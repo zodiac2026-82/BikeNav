@@ -186,6 +186,9 @@ struct ContentView: View {
     @State private var navigating = false
     @AppStorage("rotateNavigationMap") private var rotateNavigationMap = true
     @State private var rideProgress: RideProgress?
+    @State private var offRoute = OffRouteDetector()
+    @State private var rerouteTask: Task<Void, Never>?
+    @State private var rerouteMessage: String?
     @State private var calculating = false
     @State private var routeProgress = "Calculating..."
     @State private var arrived = false
@@ -342,6 +345,7 @@ struct ContentView: View {
             UIApplication.shared.isIdleTimerDisabled = active
         }
         .onDisappear {
+            cancelReroute()
             gps.setHeadingUpdates(false)
             UIApplication.shared.isIdleTimerDisabled = false
         }
@@ -761,6 +765,19 @@ struct ContentView: View {
         let seconds = (route?.expectedTravelTime ?? 0) * fraction
 
         return VStack(alignment: .leading, spacing: 8) {
+            if rerouteTask != nil {
+                HStack(spacing: 8) {
+                    ProgressView()
+                    Text("Recalculating route…")
+                }
+                .font(.subheadline)
+                .accessibilityElement(children: .combine)
+            } else if let rerouteMessage {
+                Text(rerouteMessage)
+                    .font(.subheadline)
+                    .foregroundStyle(.secondary)
+            }
+
             TimelineView(.periodic(from: .now, by: 30)) { context in
                 HStack(alignment: .top, spacing: 6) {
                     rideMetric(String(format: "%.1f", gps.speed), label: "km/h")
@@ -889,66 +906,14 @@ struct ContentView: View {
 
             destination = target
 
-            // Create directions request
-
-            let source = MKMapItem(
-                placemark: MKPlacemark(
-                    coordinate: startCoordinate
-                )
+            routeOptions = try await cyclingRoutes(
+                from: startCoordinate, to: target, usingOSM: useOSMRouting, showingProgress: true
             )
-
-            let request = MKDirections.Request()
-
-            request.source = source
-            request.destination = target
-
-            // Actual bicycle routing
-            // Requires iPadOS / iOS 26 or newer
-
-            request.transportType = .cycling
-            request.requestsAlternateRoutes = !useOSMRouting
-            if avoidHighways && !useOSMRouting {
-                request.highwayPreference = .avoid
-            }
-
-            if useOSMRouting {
-                let coordinate = target.location.coordinate
-                routeProgress = "Finding the download area..."
-                let preview = try? await MKDirections(request: request).calculate()
-                let start = MKMapPoint(startCoordinate)
-                let end = MKMapPoint(coordinate)
-                let endpoints = MKMapRect(x: min(start.x, end.x), y: min(start.y, end.y),
-                                          width: abs(start.x - end.x), height: abs(start.y - end.y))
-                let rectangle = preview?.routes.first?.polyline.boundingMapRect.union(endpoints) ?? endpoints
-                routeProgress = "Preparing OSM route..."
-                let osmRoutes = try await adelaideRouter.routes(
-                    from: RoutePoint(lat: startCoordinate.latitude, lon: startCoordinate.longitude),
-                    to: RoutePoint(lat: coordinate.latitude, lon: coordinate.longitude),
-                    window: AdelaideRouter.Window(rectangle),
-                    preferQuieterRoads: avoidHighways
-                )
-                guard let first = osmRoutes.first else {
-                    errorMessage = "No OSM cycling route available."
-                    return
-                }
-                routeOptions = osmRoutes
-                selectRoute(first)
-                return
-            }
-
-            let response = try await MKDirections(
-                request: request
-            ).calculate()
-
-            guard !response.routes.isEmpty else {
+            guard !routeOptions.isEmpty else {
                 errorMessage = "No cycling route available."
                 return
             }
-
-            routeOptions = response.routes.map(BikeRoute.init(apple:))
-            selectedRouteIndex = avoidHighways
-                ? routeOptions.firstIndex { $0.hasHighways == false } ?? 0
-                : 0
+            selectedRouteIndex = preferredRouteIndex(in: routeOptions)
             selectRoute(routeOptions[selectedRouteIndex])
 
         } catch {
@@ -958,6 +923,46 @@ struct ContentView: View {
         }
     }
 
+
+    private func cyclingRoutes(
+        from coordinate: CLLocationCoordinate2D, to target: MKMapItem,
+        usingOSM: Bool, showingProgress: Bool = false
+    ) async throws -> [BikeRoute] {
+        let request = MKDirections.Request()
+        request.source = MKMapItem(placemark: MKPlacemark(coordinate: coordinate))
+        request.destination = target
+        request.transportType = .cycling
+        request.requestsAlternateRoutes = !usingOSM
+        if avoidHighways && !usingOSM {
+            request.highwayPreference = .avoid
+        }
+
+        if usingOSM {
+            if showingProgress { routeProgress = "Finding the download area..." }
+            let preview = try? await MKDirections(request: request).calculate()
+            try Task.checkCancellation()
+            let targetCoordinate = target.location.coordinate
+            let start = MKMapPoint(coordinate)
+            let end = MKMapPoint(targetCoordinate)
+            let endpoints = MKMapRect(x: min(start.x, end.x), y: min(start.y, end.y),
+                                      width: abs(start.x - end.x), height: abs(start.y - end.y))
+            let rectangle = preview?.routes.first?.polyline.boundingMapRect.union(endpoints) ?? endpoints
+            if showingProgress { routeProgress = "Preparing OSM route..." }
+            return try await adelaideRouter.routes(
+                from: RoutePoint(lat: coordinate.latitude, lon: coordinate.longitude),
+                to: RoutePoint(lat: targetCoordinate.latitude, lon: targetCoordinate.longitude),
+                window: AdelaideRouter.Window(rectangle),
+                preferQuieterRoads: avoidHighways
+            )
+        }
+
+        let response = try await MKDirections(request: request).calculate()
+        return response.routes.map(BikeRoute.init(apple:))
+    }
+
+    private func preferredRouteIndex(in options: [BikeRoute]) -> Int {
+        avoidHighways ? options.firstIndex { $0.hasHighways == false } ?? 0 : 0
+    }
 
     private func selectRoute(_ selected: BikeRoute) {
         route = selected
@@ -982,6 +987,8 @@ struct ContentView: View {
         currentStep = 0
         arrived = false
         rideProgress = RideProgress(polyline: route.polyline)
+        offRoute = OffRouteDetector()
+        rerouteMessage = nil
         navigating = true
 
         updateNavigation(location)
@@ -997,7 +1004,7 @@ struct ContentView: View {
         guard navigating else { return }
 
         updateNavigationCamera(location)
-        rideProgress?.update(with: MKMapPoint(location.coordinate))
+        let distanceFromRoute = rideProgress?.update(with: MKMapPoint(location.coordinate))
 
         // Advance through the route instructions
         // when approaching the end of each step
@@ -1046,11 +1053,63 @@ struct ContentView: View {
 
                 arrived = true
                 stopNavigation()
+                return
             }
         }
 
-        // No automatic rerouting
-        // Original route remains unchanged
+        if let distanceFromRoute {
+            checkForReroute(from: location, distance: distanceFromRoute)
+        }
+    }
+
+    private func checkForReroute(from location: CLLocation, distance: Double) {
+        guard rerouteTask == nil, let destination, let route else { return }
+        let now = Date()
+        guard abs(now.timeIntervalSince(location.timestamp)) <= 15 else { return }
+        let needsReroute = offRoute.observe(distance: distance, accuracy: location.horizontalAccuracy, at: location.timestamp)
+        if (0...35).contains(location.horizontalAccuracy), distance <= 50 {
+            rerouteMessage = nil
+        }
+        guard needsReroute else { return }
+
+        rerouteMessage = nil
+        rerouteTask = Task {
+            defer {
+                if !Task.isCancelled { rerouteTask = nil }
+            }
+            do {
+                let options = try await cyclingRoutes(from: location.coordinate, to: destination,
+                                                      usingOSM: route.usesOpenStreetMap)
+                guard !Task.isCancelled, navigating else { return }
+                let index = preferredRouteIndex(in: options)
+                guard options.indices.contains(index) else {
+                    rerouteMessage = "Couldn’t find a new route. Retrying if you remain off route."
+                    return
+                }
+
+                let replacement = options[index]
+                self.route = replacement
+                routeOptions = options
+                selectedRouteIndex = index
+                steps = replacement.steps
+                currentStep = 0
+                distanceToStep = 0
+                rideProgress = RideProgress(polyline: replacement.polyline)
+                if let latest = gps.location {
+                    updateNavigation(latest)
+                }
+            } catch {
+                guard !Task.isCancelled, navigating else { return }
+                rerouteMessage = "Couldn’t update the route. Retrying if you remain off route."
+            }
+        }
+    }
+
+    private func cancelReroute() {
+        rerouteTask?.cancel()
+        rerouteTask = nil
+        rerouteMessage = nil
+        offRoute = OffRouteDetector()
     }
 
 
@@ -1089,6 +1148,7 @@ struct ContentView: View {
 
     private func stopNavigation() {
 
+        cancelReroute()
         navigating = false
         showRouteOverview()
     }
