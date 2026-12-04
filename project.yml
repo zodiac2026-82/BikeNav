@@ -15,6 +15,7 @@ targets:
       - BikeNavApp.swift
       - AdelaideRouter.swift
       - BikeRoute.swift
+      - RouteElevation.swift
       - OffRouteDetector.swift
       - path: Assets.xcassets
         buildPhase: resources

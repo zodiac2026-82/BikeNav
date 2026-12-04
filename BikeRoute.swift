@@ -6,6 +6,7 @@ struct BikeRoute {
         let end: CLLocationCoordinate2D
     }
 
+    let id = UUID()
     let name: String
     let distance: Double
     let expectedTravelTime: TimeInterval

@@ -297,6 +297,12 @@ struct ContentView: View {
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
                     .clipped()
 
+                if let route {
+                    RouteElevationView(polyline: route.polyline,
+                                       progress: navigating ? rideProgress?.fractionComplete ?? 0 : nil)
+                        .id(route.id)
+                }
+
                 // Bottom panel
 
                 if navigating {
@@ -879,57 +885,61 @@ struct ContentView: View {
     private var routeDetails: some View {
         let shortest = routeOptions.map(\.distance).min()
         let quickest = routeOptions.map(\.expectedTravelTime).min()
+        let thumbnailBounds = routeOptions.reduce(MKMapRect.null) {
+            $0.union($1.polyline.boundingMapRect)
+        }
 
         return NavigationStack {
             List {
                 ForEach(routeOptions.indices, id: \.self) { index in
                     let option = routeOptions[index]
+                    let isSelected = index == selectedRouteIndex
                     Button {
                         selectedRouteIndex = index
                         selectRoute(option)
                         showingRouteDetails = false
                     } label: {
-                        VStack(alignment: .leading, spacing: 6) {
-                            HStack {
+                        HStack(spacing: 12) {
+                            VStack(alignment: .leading, spacing: 5) {
                                 Text("Route \(index + 1)")
                                     .font(.headline)
-                                Spacer()
-                                if index == selectedRouteIndex {
-                                    Label("Selected", systemImage: "checkmark")
-                                        .font(.subheadline)
+
+                                if !option.name.isEmpty {
+                                    Text(option.name)
+                                }
+
+                                Text("\(formatDistance(option.distance)) · \(max(1, Int(option.expectedTravelTime / 60))) min")
+                                    .monospacedDigit()
+
+                                if routeOptions.count > 1 {
+                                    if option.distance == shortest {
+                                        Label("Shortest distance", systemImage: "ruler")
+                                    }
+                                    if option.expectedTravelTime == quickest {
+                                        Label("Quickest estimate", systemImage: "clock")
+                                    }
+                                }
+
+                                if let hasHighways = option.hasHighways {
+                                    Text(hasHighways ? "Includes highways" : "No highways reported")
+                                }
+
+                                ForEach(Array(option.advisoryNotices.enumerated()), id: \.offset) { _, notice in
+                                    Label(notice, systemImage: "exclamationmark.triangle")
                                 }
                             }
+                            .frame(maxWidth: .infinity, alignment: .leading)
 
-                            if !option.name.isEmpty {
-                                Text(option.name)
-                            }
-
-                            Text("\(formatDistance(option.distance)) · \(max(1, Int(option.expectedTravelTime / 60))) min")
-                                .monospacedDigit()
-
-                            if routeOptions.count > 1 {
-                                if option.distance == shortest {
-                                    Label("Shortest distance", systemImage: "ruler")
-                                }
-                                if option.expectedTravelTime == quickest {
-                                    Label("Quickest estimate", systemImage: "clock")
-                                }
-                            }
-
-                            if let hasHighways = option.hasHighways {
-                                Text(hasHighways ? "Includes highways" : "No highways reported")
-                            }
-
-                            ForEach(Array(option.advisoryNotices.enumerated()), id: \.offset) { _, notice in
-                                Label(notice, systemImage: "exclamationmark.triangle")
-                            }
+                            RouteThumbnail(polyline: option.polyline, bounds: thumbnailBounds)
                         }
                         .font(.subheadline)
                         .foregroundStyle(.primary)
-                        .padding(.vertical, 4)
+                        .padding(.vertical, 8)
                         .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
+                    .listRowBackground(isSelected ? Color(red: 0.51, green: 0.80, blue: 1).opacity(0.35) : nil)
+                    .accessibilityAddTraits(isSelected ? .isSelected : [])
                 }
             }
             .navigationTitle(routeOptions.count > 1 ? "Alternative routes" : "Route details")
@@ -1589,5 +1599,43 @@ private struct RouteOverviewMap: UIViewRepresentable {
             marker.canShowCallout = true
             return marker
         }
+    }
+}
+
+
+private struct RouteThumbnail: View {
+    let polyline: MKPolyline
+    let bounds: MKMapRect
+
+    var body: some View {
+        Canvas { context, size in
+            let points = UnsafeBufferPointer(start: polyline.points(), count: polyline.pointCount)
+            guard let first = points.first, let last = points.last, !bounds.isNull else { return }
+
+            let inset: CGFloat = 8
+            let scale = min((size.width - 2 * inset) / max(1, bounds.width),
+                            (size.height - 2 * inset) / max(1, bounds.height))
+            func project(_ point: MKMapPoint) -> CGPoint {
+                CGPoint(x: size.width / 2 + (point.x - bounds.midX) * scale,
+                        y: size.height / 2 + (point.y - bounds.midY) * scale)
+            }
+
+            var path = Path()
+            path.move(to: project(first))
+            for point in points.dropFirst() {
+                path.addLine(to: project(point))
+            }
+            context.stroke(path, with: .color(.blue), style: StrokeStyle(lineWidth: 2.5, lineCap: .round, lineJoin: .round))
+
+            let start = project(first)
+            let end = project(last)
+            context.fill(Path(ellipseIn: CGRect(x: start.x - 2.5, y: start.y - 2.5, width: 5, height: 5)),
+                         with: .color(.green))
+            context.fill(Path(ellipseIn: CGRect(x: end.x - 2.5, y: end.y - 2.5, width: 5, height: 5)),
+                         with: .color(.red))
+        }
+        .frame(width: 92, height: 62)
+        .background(Color.blue.opacity(0.09), in: RoundedRectangle(cornerRadius: 8))
+        .accessibilityHidden(true)
     }
 }
