@@ -13,6 +13,7 @@ final class LocationManager: NSObject,
     private let manager = CLLocationManager()
 
     @Published var location: CLLocation?
+    @Published private(set) var heading: CLLocationDirection?
     @Published var status = "Waiting for GPS..."
 
     override init() {
@@ -67,6 +68,33 @@ final class LocationManager: NSObject,
         didFailWithError error: Error
     ) {
         status = error.localizedDescription
+    }
+
+    func setHeadingUpdates(_ enabled: Bool) {
+        if enabled && CLLocationManager.headingAvailable() {
+            manager.headingFilter = 3
+            updateHeadingOrientation()
+            manager.startUpdatingHeading()
+        } else {
+            manager.stopUpdatingHeading()
+            heading = nil
+        }
+    }
+
+    func updateHeadingOrientation() {
+        let scene = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
+            .first { $0.activationState == .foregroundActive }
+        switch scene?.interfaceOrientation {
+        case .landscapeLeft: manager.headingOrientation = .landscapeRight
+        case .landscapeRight: manager.headingOrientation = .landscapeLeft
+        case .portraitUpsideDown: manager.headingOrientation = .portraitUpsideDown
+        default: manager.headingOrientation = .portrait
+        }
+    }
+
+    func locationManager(_ manager: CLLocationManager, didUpdateHeading newHeading: CLHeading) {
+        guard newHeading.headingAccuracy >= 0 else { return }
+        heading = newHeading.trueHeading >= 0 ? newHeading.trueHeading : newHeading.magneticHeading
     }
 
     var speed: Double {
@@ -156,6 +184,8 @@ struct ContentView: View {
     @State private var currentStep = 0
 
     @State private var navigating = false
+    @AppStorage("rotateNavigationMap") private var rotateNavigationMap = true
+    @State private var rideProgress: RideProgress?
     @State private var calculating = false
     @State private var routeProgress = "Calculating..."
     @State private var arrived = false
@@ -215,15 +245,23 @@ struct ContentView: View {
                 .overlay(alignment: .bottomTrailing) {
 
                     Button {
-                        centerOnUser()
+                        if navigating, let location = gps.location {
+                            rotateNavigationMap.toggle()
+                            updateNavigationCamera(location)
+                        } else {
+                            centerOnUser()
+                        }
                     } label: {
-                        Image(systemName: "location.fill")
+                        Image(systemName: navigating && !rotateNavigationMap ? "location.north" : "location.fill")
                             .font(.title2)
                             .padding(14)
                             .background(.regularMaterial)
                             .clipShape(Circle())
                             .shadow(radius: 3)
                     }
+                    .accessibilityLabel(navigating
+                        ? (rotateNavigationMap ? "Switch to north up" : "Follow phone heading")
+                        : "Centre on my location")
                     .padding()
                 }
 
@@ -291,12 +329,20 @@ struct ContentView: View {
         .onChange(of: useOSMRouting) {
             refreshPreview()
         }
+        .onReceive(gps.$heading.compactMap { $0 }) { _ in
+            if navigating, rotateNavigationMap, let location = gps.location {
+                updateNavigationCamera(location)
+            }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: UIDevice.orientationDidChangeNotification)) { _ in
+            if navigating { gps.updateHeadingOrientation() }
+        }
         .onChange(of: navigating) { _, active in
-
-            // Keep screen awake during navigation
+            gps.setHeadingUpdates(active)
             UIApplication.shared.isIdleTimerDisabled = active
         }
         .onDisappear {
+            gps.setHeadingUpdates(false)
             UIApplication.shared.isIdleTimerDisabled = false
         }
     }
@@ -710,52 +756,60 @@ struct ContentView: View {
     // MARK: - Navigation Footer
 
     private var navigationFooter: some View {
+        let fraction = 1 - (rideProgress?.fractionComplete ?? 0)
+        let distance = (route?.distance ?? 0) * fraction
+        let seconds = (route?.expectedTravelTime ?? 0) * fraction
 
-        HStack {
-
-            VStack(alignment: .leading) {
-
-                Text(String(format: "%.1f", gps.speed))
-                    .font(.system(size: 38, weight: .bold))
-                    .monospacedDigit()
-
-                Text("km/h")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
+        return VStack(alignment: .leading, spacing: 8) {
+            TimelineView(.periodic(from: .now, by: 30)) { context in
+                HStack(alignment: .top, spacing: 6) {
+                    rideMetric(String(format: "%.1f", gps.speed), label: "km/h")
+                    rideMetric(formatDistance(distance), label: "Distance left")
+                    rideMetric(formatRideTime(seconds), label: "Time left")
+                    rideMetric(context.date.addingTimeInterval(seconds).formatted(date: .omitted, time: .shortened),
+                               label: "Arrival")
+                }
             }
 
-            Spacer()
-
-            VStack {
-
-                Text("Step")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-
-                Text(
-                    "\(steps.isEmpty ? 0 : currentStep + 1) / \(steps.count)"
-                )
-                .font(.headline)
+            HStack {
+                if !steps.isEmpty {
+                    Text("Step \(currentStep + 1) of \(steps.count)")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+                Spacer()
+                Button(role: .destructive) {
+                    stopNavigation()
+                } label: {
+                    Label("End ride", systemImage: "stop.fill")
+                }
+                .buttonStyle(.bordered)
             }
-
-            Spacer()
-
-            Button(role: .destructive) {
-
-                stopNavigation()
-
-            } label: {
-
-                Label(
-                    "End ride",
-                    systemImage: "stop.fill"
-                )
-                .padding(8)
-            }
-            .buttonStyle(.bordered)
         }
         .padding()
         .background(.regularMaterial)
+    }
+
+    private func rideMetric(_ value: String, label: String) -> some View {
+        VStack(alignment: .leading, spacing: 3) {
+            Text(value)
+                .font(.headline)
+                .monospacedDigit()
+                .lineLimit(1)
+                .minimumScaleFactor(0.65)
+            Text(label)
+                .font(.caption)
+                .foregroundStyle(.secondary)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    private func formatRideTime(_ seconds: TimeInterval) -> String {
+        let minutes = max(0, Int(ceil(seconds / 60)))
+        if minutes >= 60 {
+            return "\(minutes / 60) h \(minutes % 60) m"
+        }
+        return "\(minutes) min"
     }
 
 
@@ -835,23 +889,6 @@ struct ContentView: View {
 
             destination = target
 
-            if useOSMRouting {
-                let coordinate = target.location.coordinate
-                routeProgress = "Preparing Adelaide route..."
-                let osmRoutes = try await adelaideRouter.routes(
-                    from: RoutePoint(lat: startCoordinate.latitude, lon: startCoordinate.longitude),
-                    to: RoutePoint(lat: coordinate.latitude, lon: coordinate.longitude),
-                    preferQuieterRoads: avoidHighways
-                )
-                guard let first = osmRoutes.first else {
-                    errorMessage = "No OSM cycling route available."
-                    return
-                }
-                routeOptions = osmRoutes
-                selectRoute(first)
-                return
-            }
-
             // Create directions request
 
             let source = MKMapItem(
@@ -869,9 +906,34 @@ struct ContentView: View {
             // Requires iPadOS / iOS 26 or newer
 
             request.transportType = .cycling
-            request.requestsAlternateRoutes = true
-            if avoidHighways {
+            request.requestsAlternateRoutes = !useOSMRouting
+            if avoidHighways && !useOSMRouting {
                 request.highwayPreference = .avoid
+            }
+
+            if useOSMRouting {
+                let coordinate = target.location.coordinate
+                routeProgress = "Finding the download area..."
+                let preview = try? await MKDirections(request: request).calculate()
+                let start = MKMapPoint(startCoordinate)
+                let end = MKMapPoint(coordinate)
+                let endpoints = MKMapRect(x: min(start.x, end.x), y: min(start.y, end.y),
+                                          width: abs(start.x - end.x), height: abs(start.y - end.y))
+                let rectangle = preview?.routes.first?.polyline.boundingMapRect.union(endpoints) ?? endpoints
+                routeProgress = "Preparing OSM route..."
+                let osmRoutes = try await adelaideRouter.routes(
+                    from: RoutePoint(lat: startCoordinate.latitude, lon: startCoordinate.longitude),
+                    to: RoutePoint(lat: coordinate.latitude, lon: coordinate.longitude),
+                    window: AdelaideRouter.Window(rectangle),
+                    preferQuieterRoads: avoidHighways
+                )
+                guard let first = osmRoutes.first else {
+                    errorMessage = "No OSM cycling route available."
+                    return
+                }
+                routeOptions = osmRoutes
+                selectRoute(first)
+                return
             }
 
             let response = try await MKDirections(
@@ -911,7 +973,7 @@ struct ContentView: View {
 
     private func startNavigation() {
 
-        guard route != nil,
+        guard let route,
               let location = gps.location,
               !demoRoute else {
             return
@@ -919,6 +981,7 @@ struct ContentView: View {
 
         currentStep = 0
         arrived = false
+        rideProgress = RideProgress(polyline: route.polyline)
         navigating = true
 
         updateNavigation(location)
@@ -933,21 +996,8 @@ struct ContentView: View {
 
         guard navigating else { return }
 
-        // Follow GPS position and direction of travel
-
-        let heading = location.course >= 0 &&
-                      location.speed > 1
-                      ? location.course
-                      : 0
-
-        camera = .camera(
-            MapCamera(
-                centerCoordinate: location.coordinate,
-                distance: 650,
-                heading: heading,
-                pitch: 0
-            )
-        )
+        updateNavigationCamera(location)
+        rideProgress?.update(with: MKMapPoint(location.coordinate))
 
         // Advance through the route instructions
         // when approaching the end of each step
@@ -1001,6 +1051,14 @@ struct ContentView: View {
 
         // No automatic rerouting
         // Original route remains unchanged
+    }
+
+
+    private func updateNavigationCamera(_ location: CLLocation) {
+        let course = location.course >= 0 && location.speed > 1 ? location.course : 0
+        let heading = rotateNavigationMap ? (gps.heading ?? course) : 0
+        camera = .camera(MapCamera(centerCoordinate: location.coordinate,
+                                   distance: 650, heading: heading, pitch: 0))
     }
 
 

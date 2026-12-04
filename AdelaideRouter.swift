@@ -10,11 +10,38 @@ struct RoutePoint {
 }
 
 actor AdelaideRouter {
-    private struct Manifest: Decodable {
-        struct Asset: Decodable { let sha256: String }
+    struct Window {
+        let south: Double
+        let west: Double
+        let north: Double
+        let east: Double
 
-        let schema: Int
-        let graph: Asset
+        init(_ rect: MKMapRect) {
+            let topLeft = MKMapPoint(x: rect.minX, y: rect.minY).coordinate
+            let bottomRight = MKMapPoint(x: rect.maxX, y: rect.maxY).coordinate
+            let latitudePadding = 4000 / 111_195.0
+            let longitudePadding = latitudePadding / max(0.1, cos(topLeft.latitude * .pi / 180))
+            south = bottomRight.latitude - latitudePadding
+            west = topLeft.longitude - longitudePadding
+            north = topLeft.latitude + latitudePadding
+            east = bottomRight.longitude + longitudePadding
+        }
+
+        func overlaps(_ bounds: [Double]) -> Bool {
+            bounds.count == 4 && south <= bounds[2] && north >= bounds[0]
+                && west <= bounds[3] && east >= bounds[1]
+        }
+    }
+
+    private struct Manifest: Decodable {
+        struct Tile: Decodable {
+            let path: String
+            let asset: String
+            let sha256: String
+            let bounds: [Double]
+        }
+
+        let tiles: [Tile]
     }
 
     private struct Response: Decodable {
@@ -62,25 +89,33 @@ actor AdelaideRouter {
         }
     }
 
-    private let remote = URL(string: "https://github.com/zodiac2026-82/BikeNav/releases/download/adelaide-pilot-data-v2/")!
+    private let remote = URL(string: "https://github.com/zodiac2026-82/BikeNav/releases/download/adelaide-routing-tiles-v1/")!
     private let cacheLifetime: TimeInterval = 30 * 24 * 60 * 60
     private let fileManager = FileManager.default
     private var engine: Valhalla?
-    private var loadedDirectory: URL?
 
     static func mayCover(_ point: RoutePoint) -> Bool {
         (-34.98 ... -34.87).contains(point.lat) && (138.55 ... 138.66).contains(point.lon)
     }
 
-    func routes(from start: RoutePoint, to end: RoutePoint, preferQuieterRoads: Bool) async throws -> [BikeRoute] {
+    func routes(
+        from start: RoutePoint, to end: RoutePoint, window: Window, preferQuieterRoads: Bool
+    ) async throws -> [BikeRoute] {
         guard Self.mayCover(start), Self.mayCover(end) else { throw RoutingError.outsideArea }
-        let directory = try await files()
-        if directory != loadedDirectory {
-            let config = try ValhallaConfig(tileExtractTar: directory.appendingPathComponent("adelaide-tiles.tar"))
-            engine = try Valhalla(config)
-            loadedDirectory = directory
-            removeOldDownloads(except: directory)
+        let manifest = try await tileManifest()
+        let selected = manifest.tiles.filter { window.overlaps($0.bounds) }
+        guard selected.contains(where: { $0.path.hasPrefix("2/") }) else { throw RoutingError.outsideArea }
+        try await prepare(selected)
+        do {
+            return try calculate(from: start, to: end, preferQuieterRoads: preferQuieterRoads)
+        } catch RoutingError.noRoute where selected.count < manifest.tiles.count {
+            // A detour may need a neighbouring tile beyond the initial window.
+            try await prepare(manifest.tiles)
+            return try calculate(from: start, to: end, preferQuieterRoads: preferQuieterRoads)
         }
+    }
+
+    private func calculate(from start: RoutePoint, to end: RoutePoint, preferQuieterRoads: Bool) throws -> [BikeRoute] {
         guard let engine else { throw RoutingError.invalidData }
         try Task.checkCancellation()
 
@@ -137,55 +172,66 @@ actor AdelaideRouter {
     }
 
     private var cacheRoot: URL {
-        URL.applicationSupportDirectory.appendingPathComponent("AdelaideRouting", isDirectory: true)
+        URL.applicationSupportDirectory.appendingPathComponent("AdelaideRoutingTiles-v1", isDirectory: true)
     }
 
-    private func files() async throws -> URL {
+    private func tileManifest() async throws -> Manifest {
         var root = cacheRoot
         try fileManager.createDirectory(at: root, withIntermediateDirectories: true)
         var values = URLResourceValues()
         values.isExcludedFromBackup = true
         try root.setResourceValues(values)
 
-        let pointer = root.appendingPathComponent("current")
-        if let name = try? String(contentsOf: pointer, encoding: .utf8), UUID(uuidString: name) != nil {
-            let current = root.appendingPathComponent(name, isDirectory: true)
-            let expiryFile = current.appendingPathComponent("downloadedAt")
-            if let rawDate = try? String(contentsOf: expiryFile, encoding: .utf8),
-               let timestamp = Double(rawDate), Date().timeIntervalSince1970 - timestamp < cacheLifetime,
-               (try? String(contentsOf: current.appendingPathComponent("schema"), encoding: .utf8)) == "2",
-               fileManager.fileExists(atPath: current.appendingPathComponent("adelaide-tiles.tar").path) {
-                return current
-            }
+        let cached = root.appendingPathComponent("manifest.json")
+        if isFresh(cached), let data = try? Data(contentsOf: cached),
+           let manifest = try? JSONDecoder().decode(Manifest.self, from: data) {
+            return manifest
         }
 
-        let manifestLocation = remote.appendingPathComponent("adelaide-manifest.json")
-        let (manifestBytes, response) = try await URLSession.shared.data(from: manifestLocation)
+        let (data, response) = try await URLSession.shared.data(from: remote.appendingPathComponent("manifest.json"))
         guard (response as? HTTPURLResponse)?.statusCode == 200 else { throw RoutingError.unavailable }
-        let manifest = try JSONDecoder().decode(Manifest.self, from: manifestBytes)
-        guard manifest.schema == 2 else { throw RoutingError.invalidData }
+        let manifest = try JSONDecoder().decode(Manifest.self, from: data)
+        try data.write(to: cached, options: .atomic)
+        return manifest
+    }
 
-        let name = UUID().uuidString
-        let staging = root.appendingPathComponent(name, isDirectory: true)
-        try fileManager.createDirectory(at: staging, withIntermediateDirectories: false)
-        do {
-            try await download("adelaide-tiles.tar", expected: manifest.graph.sha256, to: staging)
-            try String(Date().timeIntervalSince1970).write(
-                to: staging.appendingPathComponent("downloadedAt"), atomically: true, encoding: .utf8
-            )
-            try String(manifest.schema).write(
-                to: staging.appendingPathComponent("schema"), atomically: true, encoding: .utf8
-            )
-            try name.write(to: pointer, atomically: true, encoding: .utf8)
-            return staging
-        } catch {
-            try? fileManager.removeItem(at: staging)
-            throw error
+    private func isFresh(_ url: URL) -> Bool {
+        guard let modified = try? url.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate else {
+            return false
+        }
+        return Date().timeIntervalSince(modified) < cacheLifetime
+    }
+
+    private func prepare(_ tiles: [Manifest.Tile]) async throws {
+        let directory = cacheRoot.appendingPathComponent("graph", isDirectory: true)
+        let present = fileManager.enumerator(at: directory, includingPropertiesForKeys: nil)
+        let expired = (present?.allObjects as? [URL] ?? []).filter {
+            $0.pathExtension == "gph" && !isFresh($0)
+        }
+        if !expired.isEmpty {
+            engine = nil
+            for file in expired { try fileManager.removeItem(at: file) }
+        }
+        for tile in tiles {
+            guard tile.path.range(of: #"^[012](?:/[0-9]{3})+\.gph$"#, options: .regularExpression) != nil,
+                  tile.asset == tile.path.replacingOccurrences(of: "/", with: "-") else {
+                throw RoutingError.invalidData
+            }
+            let destination = directory.appendingPathComponent(tile.path)
+            if !isFresh(destination) {
+                engine = nil
+                try await download(tile, to: destination)
+            }
+        }
+        if engine == nil {
+            let config = try ValhallaConfig(tilesDir: directory)
+            engine = try Valhalla(config)
         }
     }
 
-    private func download(_ file: String, expected: String, to directory: URL) async throws {
-        let (temporary, response) = try await URLSession.shared.download(from: remote.appendingPathComponent(file))
+    private func download(_ tile: Manifest.Tile, to destination: URL) async throws {
+        let (temporary, response) = try await URLSession.shared.download(from: remote.appendingPathComponent(tile.asset))
+        defer { try? fileManager.removeItem(at: temporary) }
         guard (response as? HTTPURLResponse)?.statusCode == 200 else { throw RoutingError.unavailable }
 
         let handle = try FileHandle(forReadingFrom: temporary)
@@ -196,18 +242,10 @@ actor AdelaideRouter {
             hash.update(data: bytes)
         }
         let checksum = hash.finalize().map { String(format: "%02x", $0) }.joined()
-        guard checksum == expected else { throw RoutingError.invalidData }
-        try fileManager.moveItem(at: temporary, to: directory.appendingPathComponent(file))
-    }
-
-    private func removeOldDownloads(except directory: URL) {
-        guard let children = try? fileManager.contentsOfDirectory(at: cacheRoot, includingPropertiesForKeys: nil) else {
-            return
-        }
-        for child in children where child.lastPathComponent != directory.lastPathComponent
-            && UUID(uuidString: child.lastPathComponent) != nil {
-            try? fileManager.removeItem(at: child)
-        }
+        guard checksum == tile.sha256 else { throw RoutingError.invalidData }
+        try fileManager.createDirectory(at: destination.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try fileManager.setAttributes([.modificationDate: Date()], ofItemAtPath: temporary.path)
+        try fileManager.moveItem(at: temporary, to: destination)
     }
 
     private static func decodeShape(_ encoded: String) throws -> [RoutePoint] {
