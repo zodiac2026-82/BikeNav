@@ -4,6 +4,8 @@ set -euo pipefail
 work="$1"
 mkdir -p "$work"
 git clone --depth 1 --branch 2025.12.12 https://github.com/microsoft/vcpkg.git "$work/vcpkg"
+# The mobile package resolves ports from a different commit than its suggested CLI tag.
+git -C "$work/vcpkg" fetch --depth 1 origin 9eec002df1cd109f8f104cd966a763daf9751489
 "$work/vcpkg/bootstrap-vcpkg.sh" -disableMetrics
 git clone --depth 1 --branch 0.6.6 --recurse-submodules --shallow-submodules \
   https://github.com/Rallista/valhalla-mobile.git "$work/valhalla-mobile"
