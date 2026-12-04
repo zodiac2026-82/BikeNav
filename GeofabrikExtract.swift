@@ -1,0 +1,145 @@
+import Foundation
+#if canImport(FoundationNetworking)
+import FoundationNetworking
+#endif
+
+struct GeofabrikExtracts {
+    struct Window {
+        let south, west, north, east: Double
+        fileprivate var corners: [[Double]] {
+            [[west, south], [east, south], [east, north], [west, north]]
+        }
+    }
+
+    struct Extract {
+        let id: String
+        let url: URL
+    }
+
+    private struct Index: Decodable {
+        struct Feature: Decodable {
+            struct Properties: Decodable {
+                let id: String
+                let urls: [String: URL]
+            }
+            let properties: Properties
+            let geometry: Geometry?
+        }
+        let features: [Feature]
+    }
+
+    private struct Geometry: Decodable {
+        let polygons: [[[[Double]]]]
+        private enum Key: String, CodingKey { case type, coordinates }
+        init(from decoder: Decoder) throws {
+            let data = try decoder.container(keyedBy: Key.self)
+            switch try data.decode(String.self, forKey: .type) {
+            case "Polygon": polygons = [try data.decode([[[Double]]].self, forKey: .coordinates)]
+            case "MultiPolygon": polygons = try data.decode([[[[Double]]]].self, forKey: .coordinates)
+            default: polygons = []
+            }
+        }
+    }
+
+    func extracts(covering windows: [Window]) async throws -> [Extract?] {
+        let url = URL(string: "https://download.geofabrik.de/index-v1.json")!
+        let (data, response) = try await URLSession.shared.data(from: url)
+        guard (response as? HTTPURLResponse)?.statusCode == 200 else { throw URLError(.badServerResponse) }
+        let features = try JSONDecoder().decode(Index.self, from: data).features
+        return windows.map { window in
+            features.compactMap { feature -> (Extract, Double)? in
+                guard let url = feature.properties.urls["pbf"], Self.isSource(url),
+                      let polygons = feature.geometry?.polygons,
+                      polygons.contains(where: { Self.covers(window, polygon: $0) })
+                else { return nil }
+                let area = polygons.reduce(0) { total, polygon in
+                    total + (polygon.first.map(Self.area) ?? 0)
+                }
+                return (Extract(id: feature.properties.id, url: url), area)
+            }.min { $0.1 < $1.1 }?.0
+        }
+    }
+
+    func download(_ extract: Extract, to directory: URL) async throws -> URL {
+        guard Self.isSource(extract.url),
+              extract.id.range(of: #"^[A-Za-z0-9_-]+$"#, options: .regularExpression) != nil
+        else { throw URLError(.badURL) }
+        let files = FileManager.default
+        try files.createDirectory(at: directory, withIntermediateDirectories: true)
+        let destination = directory.appendingPathComponent(extract.id + ".osm.pbf")
+        if let modified = try? destination.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate,
+           Date().timeIntervalSince(modified) < 30 * 24 * 60 * 60 {
+            return destination
+        }
+        let (temporary, response) = try await URLSession.shared.download(from: extract.url)
+        defer { try? files.removeItem(at: temporary) }
+        guard (response as? HTTPURLResponse)?.statusCode == 200,
+              let finalURL = response.url, Self.isSource(finalURL) else { throw URLError(.badServerResponse) }
+
+        let handle = try FileHandle(forReadingFrom: temporary)
+        defer { try? handle.close() }
+        guard let header = try handle.read(upToCount: 64),
+              header.range(of: Data("OSMHeader".utf8)) != nil else { throw URLError(.cannotDecodeRawData) }
+
+        let staging = directory.appendingPathComponent(UUID().uuidString + ".pbf")
+        defer { try? files.removeItem(at: staging) }
+        try files.moveItem(at: temporary, to: staging)
+        if files.fileExists(atPath: destination.path) {
+            _ = try files.replaceItemAt(destination, withItemAt: staging)
+        } else {
+            try files.moveItem(at: staging, to: destination)
+        }
+        return destination
+    }
+
+    private static func isSource(_ url: URL) -> Bool {
+        url.scheme == "https" && url.host == "download.geofabrik.de" && url.path.hasSuffix(".osm.pbf")
+    }
+
+    private static func covers(_ window: Window, polygon: [[[Double]]]) -> Bool {
+        guard window.south < window.north, window.west < window.east,
+              let exterior = polygon.first, exterior.count >= 4,
+              polygon.allSatisfy({ $0.allSatisfy { $0.count >= 2 } }) else { return false }
+        let corners = window.corners
+        guard corners.allSatisfy({ point in
+            inside(point, ring: exterior) && !polygon.dropFirst().contains { inside(point, ring: $0) }
+        }) else { return false }
+        let edges = Array(zip(corners, Array(corners.dropFirst()) + [corners[0]]))
+        for ring in polygon {
+            for (a, b) in zip(ring, ring.dropFirst()) {
+                if (window.west...window.east).contains(a[0]) && (window.south...window.north).contains(a[1]) {
+                    return false
+                }
+                if edges.contains(where: { intersects(a, b, $0.0, $0.1) }) { return false }
+            }
+        }
+        return true
+    }
+
+    private static func inside(_ point: [Double], ring: [[Double]]) -> Bool {
+        var inside = false
+        for (a, b) in zip(ring, ring.dropFirst()) {
+            if (a[1] > point[1]) != (b[1] > point[1]),
+               point[0] < a[0] + (b[0] - a[0]) * (point[1] - a[1]) / (b[1] - a[1]) {
+                inside.toggle()
+            }
+        }
+        return inside
+    }
+
+    private static func intersects(_ a: [Double], _ b: [Double], _ c: [Double], _ d: [Double]) -> Bool {
+        func side(_ a: [Double], _ b: [Double], _ p: [Double]) -> Double {
+            (b[0] - a[0]) * (p[1] - a[1]) - (b[1] - a[1]) * (p[0] - a[0])
+        }
+        return side(a, b, c) * side(a, b, d) < 0 && side(c, d, a) * side(c, d, b) < 0
+    }
+
+    private static func area(_ ring: [[Double]]) -> Double {
+        guard ring.allSatisfy({ $0.count >= 2 }) else { return 0 }
+        let sum = zip(ring, ring.dropFirst()).reduce(0.0) { total, edge in
+            let (a, b) = edge
+            return total + a[0] * b[1] - b[0] * a[1]
+        }
+        return abs(sum) / 2
+    }
+}
