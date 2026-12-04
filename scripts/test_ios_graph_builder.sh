@@ -31,6 +31,27 @@ spatialite["dependencies"] = [
     for dep in spatialite["dependencies"]
 ]
 spatialite_path.write_text(json.dumps(spatialite, indent=2))
+
+# Build the ordinary static library. The SQLite loadable module omits the
+# connection lifecycle functions used by Valhalla.
+spatialite_port = spatialite_path.with_name("portfile.cmake")
+port = spatialite_port.read_text()
+configure = "    vcpkg_make_configure("
+assert port.count(configure) == 1
+static_only = r'''    vcpkg_replace_string("${SOURCE_PATH}/src/Makefile.am"
+        "lib_LTLIBRARIES = libspatialite.la mod_spatialite.la"
+        "lib_LTLIBRARIES = libspatialite.la")
+    file(GLOB_RECURSE spatialite_makefiles "${SOURCE_PATH}/src/*/Makefile.am")
+    foreach(makefile IN LISTS spatialite_makefiles)
+        file(READ "${makefile}" makefile_content)
+        if(makefile_content MATCHES "noinst_LTLIBRARIES = (lib[^ ]+\\.la) [^ \n]+\\.la")
+            vcpkg_replace_string("${makefile}" "${CMAKE_MATCH_0}"
+                "noinst_LTLIBRARIES = ${CMAKE_MATCH_1}")
+        endif()
+    endforeach()
+'''
+spatialite_port.write_text(port.replace(configure, static_only + configure))
+
 proj_path = Path(sys.argv[3])
 proj = json.loads(proj_path.read_text())
 proj["default-features"] = []
@@ -130,6 +151,22 @@ cmake -G Ninja -S "$work/valhalla-mobile/src" -B "$work/build" \
   -DVCPKG_OVERLAY_TRIPLETS="$work/release-triplets;$work/valhalla-mobile/triplets" \
   -DCMAKE_SYSTEM_NAME=iOS -DCMAKE_OSX_SYSROOT=iphoneos \
   -DCMAKE_OSX_ARCHITECTURES=arm64 -DCMAKE_OSX_DEPLOYMENT_TARGET=26.0
+# Check the installed archive before compiling the full graph builder.
+spatialite_archive="$work/build/vcpkg_installed/arm64-ios/lib/libspatialite.a"
+xcrun nm -gU "$spatialite_archive" > "$work/spatialite-symbols.txt"
+grep -E ' [Tt] _spatialite_init_ex so it survives link failures.
+if [[ "${2:-}" != configure ]]; then
+  cmake --build "$work/build" --target graph-builder-link-test --parallel "$(sysctl -n hw.ncpu)"
+  file "$work/build/graph-builder-link-test"
+fi
+ "$work/spatialite-symbols.txt"
+grep -E ' [Tt] _spatialite_cleanup_ex so it survives link failures.
+if [[ "${2:-}" != configure ]]; then
+  cmake --build "$work/build" --target graph-builder-link-test --parallel "$(sysctl -n hw.ncpu)"
+  file "$work/build/graph-builder-link-test"
+fi
+ "$work/spatialite-symbols.txt"
+
 # CI saves the dependency cache before linking so it survives link failures.
 if [[ "${2:-}" != configure ]]; then
   cmake --build "$work/build" --target graph-builder-link-test --parallel "$(sysctl -n hw.ncpu)"
