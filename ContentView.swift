@@ -148,6 +148,8 @@ struct ContentView: View {
     @State private var route: MKRoute?
     @State private var routeOptions: [MKRoute] = []
     @State private var selectedRouteIndex = 0
+    @State private var showingRouteDetails = false
+    @AppStorage("avoidHighways") private var avoidHighways = false
     @State private var steps: [MKRoute.Step] = []
     @State private var currentStep = 0
 
@@ -175,71 +177,75 @@ struct ContentView: View {
                 searchPanel
             }
 
-            // Interactive map
-
-            Map(position: $camera) {
-
-                UserAnnotation()
-
-                if demoRoute {
-                    Marker(
-                        "Demo start",
-                        coordinate: demoStart
-                    )
-                    .tint(.green)
-                }
-
-                if let destination = destination {
-                    Marker(item: destination)
-                        .tint(.red)
-                }
-
-                if let route = route {
-                    MapPolyline(route.polyline)
-                        .stroke(.blue, lineWidth: 6)
-                }
-            }
-            .mapStyle(.standard(elevation: .flat))
-            .mapControls {
-                MapCompass()
-                MapScaleView()
-            }
-            .overlay(alignment: .bottomTrailing) {
-
-                Button {
-                    centerOnUser()
-                } label: {
-                    Image(systemName: "location.fill")
-                        .font(.title2)
-                        .padding(14)
-                        .background(.regularMaterial)
-                        .clipShape(Circle())
-                        .shadow(radius: 3)
-                }
-                .padding()
-            }
-
-            // Bottom panel
-
-            if navigating {
-                navigationFooter
-
-            } else if let route = route {
-                routePreview(route)
-
+            if destinationFocused && !navigating {
+                destinationSuggestions
             } else {
+                // Interactive map
 
-                Text(gps.status)
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                    .padding(12)
-            }
+                Map(position: $camera) {
 
-            if !errorMessage.isEmpty {
-                Text(errorMessage)
-                    .font(.caption)
-                    .foregroundStyle(.red)
+                    UserAnnotation()
+
+                    if demoRoute {
+                        Marker(
+                            "Demo start",
+                            coordinate: demoStart
+                        )
+                        .tint(.green)
+                    }
+
+                    if let destination = destination {
+                        Marker(item: destination)
+                            .tint(.red)
+                    }
+
+                    if let route = route {
+                        MapPolyline(route.polyline)
+                            .stroke(.blue, lineWidth: 6)
+                    }
+                }
+                .mapStyle(.standard(elevation: .flat))
+                .mapControls {
+                    MapCompass()
+                    MapScaleView()
+                }
+                .overlay(alignment: .bottomTrailing) {
+
+                    Button {
+                        centerOnUser()
+                    } label: {
+                        Image(systemName: "location.fill")
+                            .font(.title2)
+                            .padding(14)
+                            .background(.regularMaterial)
+                            .clipShape(Circle())
+                            .shadow(radius: 3)
+                    }
                     .padding()
+                }
+
+                // Bottom panel
+
+                if navigating {
+                    navigationFooter
+
+                } else if let route = route {
+                    routePreview(route)
+
+                } else {
+
+                    Text(gps.status)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .padding(12)
+                }
+
+                if !errorMessage.isEmpty {
+                    Text(errorMessage)
+                        .font(.caption)
+                        .foregroundStyle(.red)
+                        .padding()
+                }
             }
         }
         .onAppear {
@@ -271,6 +277,15 @@ struct ContentView: View {
                         longitudinalMeters: 1500
                     )
                 )
+            }
+        }
+        .sheet(isPresented: $showingRouteDetails) {
+            routeDetails
+        }
+        .onChange(of: avoidHighways) {
+            guard !calculating, route != nil, let destination else { return }
+            Task {
+                await calculateRoute(resolvedDestination: destination)
             }
         }
         .onChange(of: navigating) { _, active in
@@ -349,39 +364,22 @@ struct ContentView: View {
                     }
                     .disabled(calculating)
                 }
+
+                if destinationFocused {
+                    Button("Done") {
+                        destinationFocused = false
+                    }
+                    .font(.subheadline)
+                }
             }
             .padding(12)
             .background(Color.gray.opacity(0.12))
             .clipShape(RoundedRectangle(cornerRadius: 10))
 
-            if destinationFocused && !calculating && !autocomplete.results.isEmpty {
-                ScrollView {
-                    VStack(alignment: .leading, spacing: 0) {
-                        ForEach(autocomplete.results, id: \.self) { suggestion in
-                            Button {
-                                Task {
-                                    await calculateRoute(completion: suggestion)
-                                }
-                            } label: {
-                                VStack(alignment: .leading, spacing: 3) {
-                                    Text(suggestion.title)
-                                        .foregroundStyle(.primary)
-
-                                    if !suggestion.subtitle.isEmpty {
-                                        Text(suggestion.subtitle)
-                                            .font(.caption)
-                                            .foregroundStyle(.secondary)
-                                    }
-                                }
-                                .frame(maxWidth: .infinity, alignment: .leading)
-                                .padding(.vertical, 8)
-                                .contentShape(Rectangle())
-                            }
-                            .buttonStyle(.plain)
-                        }
-                    }
-                }
-                .frame(maxHeight: 155)
+            if !destinationFocused {
+                Toggle("Avoid highways", isOn: $avoidHighways)
+                    .font(.subheadline)
+                    .disabled(calculating)
             }
 
             Button {
@@ -419,7 +417,7 @@ struct ContentView: View {
                 ).isEmpty
             )
 
-            if gps.location == nil {
+            if gps.location == nil && !destinationFocused {
 
                 Label(
                     "No GPS yet. Preview uses central Adelaide.",
@@ -431,6 +429,59 @@ struct ContentView: View {
         }
         .padding()
         .background(.regularMaterial)
+    }
+
+
+    private var destinationSuggestions: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 0) {
+                if autocomplete.results.isEmpty {
+                    Text(
+                        destinationText.trimmingCharacters(in: .whitespacesAndNewlines).count < 2
+                        ? "Enter a street address, suburb or town."
+                        : "Keep typing for suggestions, or tap Preview route to search."
+                    )
+                    .font(.subheadline)
+                    .foregroundStyle(.secondary)
+                    .padding(.vertical, 12)
+                }
+
+                ForEach(autocomplete.results, id: \.self) { suggestion in
+                    Button {
+                        Task {
+                            await calculateRoute(completion: suggestion)
+                        }
+                    } label: {
+                        HStack(alignment: .top, spacing: 12) {
+                            Image(systemName: "mappin")
+                                .foregroundStyle(.secondary)
+
+                            VStack(alignment: .leading, spacing: 4) {
+                                Text(suggestion.title)
+                                    .foregroundStyle(.primary)
+
+                                if !suggestion.subtitle.isEmpty {
+                                    Text(suggestion.subtitle)
+                                        .font(.subheadline)
+                                        .foregroundStyle(.secondary)
+                                }
+                            }
+                            .fixedSize(horizontal: false, vertical: true)
+
+                            Spacer()
+                        }
+                        .padding(.vertical, 11)
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+
+                    Divider()
+                }
+            }
+            .padding(.horizontal)
+        }
+        .scrollDismissesKeyboard(.never)
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 
 
@@ -486,19 +537,13 @@ struct ContentView: View {
                 }
             }
 
-            if routeOptions.count > 1 {
-                Picker("Cycling route", selection: $selectedRouteIndex) {
-                    ForEach(routeOptions.indices, id: \.self) { index in
-                        let option = routeOptions[index]
-                        let minutes = max(1, Int(option.expectedTravelTime / 60))
-                        Text("Route \(index + 1) · \(formatDistance(option.distance)) · \(minutes) min")
-                            .tag(index)
-                    }
-                }
-                .onChange(of: selectedRouteIndex) { _, index in
-                    guard routeOptions.indices.contains(index) else { return }
-                    selectRoute(routeOptions[index])
-                }
+            if route.hasHighways {
+                Label("Includes highways", systemImage: "exclamationmark.triangle")
+                    .font(.subheadline)
+            }
+
+            Button(routeOptions.count > 1 ? "Compare \(routeOptions.count) routes" : "Route details") {
+                showingRouteDetails = true
             }
 
             Button {
@@ -526,6 +571,73 @@ struct ContentView: View {
         }
         .padding()
         .background(.regularMaterial)
+    }
+
+
+    private var routeDetails: some View {
+        let shortest = routeOptions.map(\.distance).min()
+        let quickest = routeOptions.map(\.expectedTravelTime).min()
+
+        return NavigationStack {
+            List {
+                ForEach(routeOptions.indices, id: \.self) { index in
+                    let option = routeOptions[index]
+                    Button {
+                        selectedRouteIndex = index
+                        selectRoute(option)
+                        showingRouteDetails = false
+                    } label: {
+                        VStack(alignment: .leading, spacing: 6) {
+                            HStack {
+                                Text("Route \(index + 1)")
+                                    .font(.headline)
+                                Spacer()
+                                if index == selectedRouteIndex {
+                                    Label("Selected", systemImage: "checkmark")
+                                        .font(.subheadline)
+                                }
+                            }
+
+                            if !option.name.isEmpty {
+                                Text(option.name)
+                            }
+
+                            Text("\(formatDistance(option.distance)) · \(max(1, Int(option.expectedTravelTime / 60))) min")
+                                .monospacedDigit()
+
+                            if routeOptions.count > 1 {
+                                if option.distance == shortest {
+                                    Label("Shortest distance", systemImage: "ruler")
+                                }
+                                if option.expectedTravelTime == quickest {
+                                    Label("Quickest estimate", systemImage: "clock")
+                                }
+                            }
+
+                            Text(option.hasHighways ? "Includes highways" : "No highways reported")
+
+                            ForEach(Array(option.advisoryNotices.enumerated()), id: \.offset) { _, notice in
+                                Label(notice, systemImage: "exclamationmark.triangle")
+                            }
+                        }
+                        .font(.subheadline)
+                        .foregroundStyle(.primary)
+                        .padding(.vertical, 4)
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+            .navigationTitle(routeOptions.count > 1 ? "Compare routes" : "Route details")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("Done") {
+                        showingRouteDetails = false
+                    }
+                }
+            }
+        }
     }
 
 
@@ -629,10 +741,13 @@ struct ContentView: View {
 
     // MARK: - Calculate Bicycle Route
 
-    private func calculateRoute(completion: MKLocalSearchCompletion? = nil) async {
+    private func calculateRoute(
+        completion: MKLocalSearchCompletion? = nil,
+        resolvedDestination: MKMapItem? = nil
+    ) async {
 
         let query = destinationText.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !calculating, completion != nil || !query.isEmpty else { return }
+        guard !calculating, resolvedDestination != nil || completion != nil || !query.isEmpty else { return }
 
         calculating = true
         destinationFocused = false
@@ -664,30 +779,30 @@ struct ContentView: View {
 
         do {
 
-            // Search for the destination
-
-            let searchRequest: MKLocalSearch.Request
-            if let completion {
-                searchRequest = MKLocalSearch.Request(completion: completion)
+            let target: MKMapItem
+            if let resolvedDestination {
+                target = resolvedDestination
             } else {
-                searchRequest = MKLocalSearch.Request()
-                searchRequest.naturalLanguageQuery = query
-            }
+                let searchRequest: MKLocalSearch.Request
+                if let completion {
+                    searchRequest = MKLocalSearch.Request(completion: completion)
+                } else {
+                    searchRequest = MKLocalSearch.Request()
+                    searchRequest.naturalLanguageQuery = query
+                }
 
-            searchRequest.region = MKCoordinateRegion(
-                center: startCoordinate,
-                latitudinalMeters: 30000,
-                longitudinalMeters: 30000
-            )
+                searchRequest.region = MKCoordinateRegion(
+                    center: startCoordinate,
+                    latitudinalMeters: 30000,
+                    longitudinalMeters: 30000
+                )
 
-            let searchResponse = try await MKLocalSearch(
-                request: searchRequest
-            ).start()
-
-            guard let target = searchResponse.mapItems.first
-            else {
-                errorMessage = "Destination not found."
-                return
+                let searchResponse = try await MKLocalSearch(request: searchRequest).start()
+                guard let match = searchResponse.mapItems.first else {
+                    errorMessage = "Destination not found."
+                    return
+                }
+                target = match
             }
 
             destination = target
@@ -710,19 +825,24 @@ struct ContentView: View {
 
             request.transportType = .cycling
             request.requestsAlternateRoutes = true
+            if avoidHighways {
+                request.highwayPreference = .avoid
+            }
 
             let response = try await MKDirections(
                 request: request
             ).calculate()
 
-            guard let calculatedRoute = response.routes.first
-            else {
+            guard !response.routes.isEmpty else {
                 errorMessage = "No cycling route available."
                 return
             }
 
             routeOptions = response.routes
-            selectRoute(calculatedRoute)
+            selectedRouteIndex = avoidHighways
+                ? routeOptions.firstIndex { !$0.hasHighways } ?? 0
+                : 0
+            selectRoute(routeOptions[selectedRouteIndex])
 
         } catch {
 
