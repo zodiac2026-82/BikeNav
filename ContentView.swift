@@ -329,9 +329,9 @@ struct ContentView: View {
         .onChange(of: useOSMRouting) {
             refreshPreview()
         }
-        .onReceive(gps.$heading.compactMap { $0 }) { _ in
+        .onReceive(gps.$heading.compactMap { $0 }) { heading in
             if navigating, rotateNavigationMap, let location = gps.location {
-                updateNavigationCamera(location)
+                updateNavigationCamera(location, deviceHeading: heading)
             }
         }
         .onReceive(NotificationCenter.default.publisher(for: UIDevice.orientationDidChangeNotification)) { _ in
@@ -1054,9 +1054,9 @@ struct ContentView: View {
     }
 
 
-    private func updateNavigationCamera(_ location: CLLocation) {
+    private func updateNavigationCamera(_ location: CLLocation, deviceHeading: CLLocationDirection? = nil) {
         let course = location.course >= 0 && location.speed > 1 ? location.course : 0
-        let heading = rotateNavigationMap ? (gps.heading ?? course) : 0
+        let heading = rotateNavigationMap ? (deviceHeading ?? gps.heading ?? course) : 0
         camera = .camera(MapCamera(centerCoordinate: location.coordinate,
                                    distance: 650, heading: heading, pitch: 0))
     }
