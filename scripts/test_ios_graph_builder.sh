@@ -5,7 +5,9 @@ work="$1"
 mkdir -p "$work"
 git clone --depth 1 --branch 2025.12.12 https://github.com/microsoft/vcpkg.git "$work/vcpkg"
 # The mobile package resolves ports from a different commit than its suggested CLI tag.
-git -C "$work/vcpkg" fetch --depth 1 origin 9eec002df1cd109f8f104cd966a763daf9751489
+baseline=9eec002df1cd109f8f104cd966a763daf9751489
+git -C "$work/vcpkg" fetch --depth 1 origin "$baseline"
+git -C "$work/vcpkg" checkout --detach "$baseline"
 "$work/vcpkg/bootstrap-vcpkg.sh" -disableMetrics
 git clone --depth 1 --branch 0.6.6 --recurse-submodules --shallow-submodules \
   https://github.com/Rallista/valhalla-mobile.git "$work/valhalla-mobile"
@@ -64,7 +66,7 @@ int main(int argc, char** argv) {
 PY
 
 cmake -G Ninja -S "$work/valhalla-mobile/src" -B "$work/build" \
-  -DCMAKE_BUILD_TYPE=Release \
+  -DCMAKE_MAKE_PROGRAM="$(command -v ninja)" -DCMAKE_BUILD_TYPE=Release \
   -DCMAKE_TOOLCHAIN_FILE="$work/vcpkg/scripts/buildsystems/vcpkg.cmake" \
   -DVCPKG_TARGET_TRIPLET=arm64-ios \
   -DVCPKG_OVERLAY_TRIPLETS="$work/valhalla-mobile/triplets" \
