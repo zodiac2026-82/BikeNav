@@ -1,0 +1,49 @@
+name: Build BikeNav IPA
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: macos-26
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Generate Xcode project
+        run: |
+          xcodebuild -version
+          brew install xcodegen
+          xcodegen generate
+
+      - name: Build unsigned iOS app
+        run: |
+          xcodebuild build \
+            -project BikeNav.xcodeproj \
+            -scheme BikeNav \
+            -configuration Release \
+            -destination 'generic/platform=iOS' \
+            -derivedDataPath "$RUNNER_TEMP/BikeNavBuild" \
+            CODE_SIGNING_ALLOWED=NO
+
+      - name: Package IPA for Sideloadly
+        run: |
+          app="$RUNNER_TEMP/BikeNavBuild/Build/Products/Release-iphoneos/BikeNav.app"
+          test -f "$app/Info.plist"
+          test -x "$app/BikeNav"
+          staging="$(mktemp -d)"
+          mkdir -p "$staging/Payload" dist
+          ditto "$app" "$staging/Payload/BikeNav.app"
+          (cd "$staging" && /usr/bin/zip -qr "$GITHUB_WORKSPACE/dist/BikeNav.ipa" Payload)
+          unzip -t dist/BikeNav.ipa
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: BikeNav-unsigned
+          path: dist/BikeNav.ipa
+          if-no-files-found: error
