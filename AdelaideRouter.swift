@@ -74,7 +74,10 @@ actor AdelaideRouter {
                 from: Data(contentsOf: directory.appendingPathComponent("adelaide-crossings.json"))
             )
             let config = try ValhallaConfig(tileExtractTar: directory.appendingPathComponent("adelaide-tiles.tar"))
-            engine = try Valhalla(config)
+            let settings = try AdelaideExclusions.configuring(JSONEncoder().encode(config))
+            let configURL = directory.appendingPathComponent("valhalla-config.json")
+            try settings.write(to: configURL, options: .atomic)
+            engine = try Valhalla(configPath: configURL.path)
             index = AdelaideCrossings(data: data)
             crossingData = data
             loadedDirectory = directory
@@ -84,7 +87,7 @@ actor AdelaideRouter {
 
         let decoder = JSONDecoder()
         decoder.keyDecodingStrategy = .convertFromSnakeCase
-        var excluded: [RoutePoint] = []
+        var exclusions = AdelaideExclusions()
         // Search again around new conflicts. Every candidate must pass the same check.
         for _ in 0..<6 {
             try Task.checkCancellation()
@@ -96,17 +99,8 @@ actor AdelaideRouter {
             if avoidHighways {
                 request["costing_options"] = ["bicycle": ["use_roads": 0]]
             }
-            if !excluded.isEmpty {
-                request["exclude_polygons"] = excluded.map { point in
-                    let dLat = 6 / 111_195.0
-                    let dLon = 6 / 91_240.0
-                    return [
-                        [point.lon - dLon, point.lat],
-                        [point.lon, point.lat + dLat],
-                        [point.lon + dLon, point.lat],
-                        [point.lon, point.lat - dLat]
-                    ]
-                }
+            if !exclusions.polygons.isEmpty {
+                request["exclude_polygons"] = exclusions.polygons
             }
             let payload = try JSONSerialization.data(withJSONObject: request)
             let reply: String
@@ -140,11 +134,7 @@ actor AdelaideRouter {
                 return BikeRoute(distance: trip.summary.length * 1000,
                                  expectedTravelTime: trip.summary.time, points: points, steps: steps)
             }
-            let newConflicts = conflicts.filter { point in
-                !excluded.contains(where: { $0.distance(to: point) <= 4 })
-            }
-            guard !newConflicts.isEmpty, excluded.count + newConflicts.count <= 30 else { break }
-            excluded.append(contentsOf: newConflicts)
+            guard exclusions.add(conflicts) else { break }
         }
         throw PilotError.noRoute
     }

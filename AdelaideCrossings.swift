@@ -138,3 +138,46 @@ struct AdelaideCrossings {
         return (minX...maxX).flatMap { x in (minY...maxY).map { Cell(x: x, y: $0) } }
     }
 }
+
+struct AdelaideExclusions {
+    private static let maxPolygons = 80
+    private static let closedRingVertexCount = 5
+    private var points: [RoutePoint] = []
+
+    static func configuring(_ data: Data) throws -> Data {
+        guard var config = try JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            throw CocoaError(.coderReadCorrupt)
+        }
+        var limits = config["service_limits"] as? [String: Any] ?? [:]
+        // Account for the closing point in every ring. Keep the separate perimeter limit intact.
+        limits["max_exclude_polygons_vertices"] = maxPolygons * closedRingVertexCount
+        config["service_limits"] = limits
+        return try JSONSerialization.data(withJSONObject: config)
+    }
+
+    mutating func add(_ conflicts: [RoutePoint]) -> Bool {
+        let originalCount = points.count
+        for point in conflicts {
+            if points.count == Self.maxPolygons { break }
+            if !points.contains(where: { $0.distance(to: point) <= 4 }) {
+                points.append(point)
+            }
+        }
+        return points.count > originalCount
+    }
+
+    var polygons: [[[Double]]] {
+        let dLat = 6 / 111_195.0
+        let dLon = 6 / 91_240.0
+        return points.map { point in
+            let west = [point.lon - dLon, point.lat]
+            return [
+                west,
+                [point.lon, point.lat + dLat],
+                [point.lon + dLon, point.lat],
+                [point.lon, point.lat - dLat],
+                west
+            ]
+        }
+    }
+}
