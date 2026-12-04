@@ -65,11 +65,17 @@ int main(int argc, char** argv) {
 """)
 PY
 
+# The probe links a Release executable and does not need a second dependency build.
+mkdir -p "$work/release-triplets"
+printf '%s\n' 'set(VCPKG_TARGET_ARCHITECTURE arm64)' \
+  'set(VCPKG_CRT_LINKAGE dynamic)' 'set(VCPKG_LIBRARY_LINKAGE static)' \
+  'set(VCPKG_CMAKE_SYSTEM_NAME iOS)' 'set(VCPKG_OSX_DEPLOYMENT_TARGET 26.0)' \
+  'set(VCPKG_BUILD_TYPE release)' > "$work/release-triplets/arm64-ios.cmake"
 cmake -G Ninja -S "$work/valhalla-mobile/src" -B "$work/build" \
   -DCMAKE_MAKE_PROGRAM="$(command -v ninja)" -DCMAKE_BUILD_TYPE=Release \
   -DCMAKE_TOOLCHAIN_FILE="$work/vcpkg/scripts/buildsystems/vcpkg.cmake" \
   -DVCPKG_TARGET_TRIPLET=arm64-ios \
-  -DVCPKG_OVERLAY_TRIPLETS="$work/valhalla-mobile/triplets" \
+  -DVCPKG_OVERLAY_TRIPLETS="$work/release-triplets;$work/valhalla-mobile/triplets" \
   -DCMAKE_SYSTEM_NAME=iOS -DCMAKE_OSX_SYSROOT=iphoneos \
   -DCMAKE_OSX_ARCHITECTURES=arm64 -DCMAKE_OSX_DEPLOYMENT_TARGET=26.0
 cmake --build "$work/build" --target graph-builder-link-test --parallel 4
