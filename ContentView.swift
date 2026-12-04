@@ -254,6 +254,7 @@ struct ContentView: View {
     @State private var routeOptions: [BikeRoute] = []
     @State private var selectedRouteIndex = 0
     @State private var showingRouteDetails = false
+    @State private var routeThumbnailMap: (routeID: UUID, snapshot: MKMapSnapshotter.Snapshot)?
     @AppStorage("avoidHighways") private var avoidHighways = false
     @State private var steps: [BikeRoute.Step] = []
     @State private var adelaideRouter = AdelaideRouter()
@@ -888,6 +889,8 @@ struct ContentView: View {
         let thumbnailBounds = routeOptions.reduce(MKMapRect.null) {
             $0.union($1.polyline.boundingMapRect)
         }
+        let thumbnailRouteID = routeOptions.first?.id
+        let snapshot = routeThumbnailMap.flatMap { $0.routeID == thumbnailRouteID ? $0.snapshot : nil }
 
         return NavigationStack {
             List {
@@ -930,7 +933,7 @@ struct ContentView: View {
                             }
                             .frame(maxWidth: .infinity, alignment: .leading)
 
-                            RouteThumbnail(polyline: option.polyline, bounds: thumbnailBounds)
+                            RouteThumbnail(polyline: option.polyline, bounds: thumbnailBounds, snapshot: snapshot)
                         }
                         .font(.subheadline)
                         .foregroundStyle(.primary)
@@ -940,6 +943,13 @@ struct ContentView: View {
                     .buttonStyle(.plain)
                     .listRowBackground(isSelected ? Color(red: 0.51, green: 0.80, blue: 1).opacity(0.35) : nil)
                     .accessibilityAddTraits(isSelected ? .isSelected : [])
+                }
+            }
+            .task(id: thumbnailRouteID) {
+                guard let thumbnailRouteID, routeThumbnailMap?.routeID != thumbnailRouteID else { return }
+                if let snapshot = try? await RouteThumbnail.makeSnapshot(bounds: thumbnailBounds),
+                   !Task.isCancelled {
+                    routeThumbnailMap = (thumbnailRouteID, snapshot)
                 }
             }
             .navigationTitle(routeOptions.count > 1 ? "Alternative routes" : "Route details")
@@ -1604,8 +1614,31 @@ private struct RouteOverviewMap: UIViewRepresentable {
 
 
 private struct RouteThumbnail: View {
+    static let size = CGSize(width: 104, height: 72)
     let polyline: MKPolyline
     let bounds: MKMapRect
+    let snapshot: MKMapSnapshotter.Snapshot?
+
+    static func makeSnapshot(bounds: MKMapRect) async throws -> MKMapSnapshotter.Snapshot {
+        let options = MKMapSnapshotter.Options()
+        options.size = size
+        options.preferredConfiguration = MKStandardMapConfiguration(elevationStyle: .flat, emphasisStyle: .muted)
+
+        // Use one map and scale for all alternatives, with extra room for the endpoints.
+        let minimumSpan = 160 * MKMapPointsPerMeterAtLatitude(MKMapPoint(x: bounds.midX, y: bounds.midY).coordinate.latitude)
+        let scale = max(max(bounds.width, minimumSpan) / (size.width - 24),
+                        max(bounds.height, minimumSpan) / (size.height - 24))
+        let width = size.width * scale
+        let height = size.height * scale
+        options.mapRect = MKMapRect(x: bounds.midX - width / 2, y: bounds.midY - height / 2,
+                                    width: width, height: height)
+        let renderer = MKMapSnapshotter(options: options)
+        return try await withTaskCancellationHandler {
+            try await renderer.start()
+        } onCancel: {
+            renderer.cancel()
+        }
+    }
 
     var body: some View {
         Canvas { context, size in
@@ -1616,7 +1649,8 @@ private struct RouteThumbnail: View {
             let scale = min((size.width - 2 * inset) / max(1, bounds.width),
                             (size.height - 2 * inset) / max(1, bounds.height))
             func project(_ point: MKMapPoint) -> CGPoint {
-                CGPoint(x: size.width / 2 + (point.x - bounds.midX) * scale,
+                if let snapshot { return snapshot.point(for: point.coordinate) }
+                return CGPoint(x: size.width / 2 + (point.x - bounds.midX) * scale,
                         y: size.height / 2 + (point.y - bounds.midY) * scale)
             }
 
@@ -1625,6 +1659,8 @@ private struct RouteThumbnail: View {
             for point in points.dropFirst() {
                 path.addLine(to: project(point))
             }
+            context.stroke(path, with: .color(.white.opacity(0.9)),
+                           style: StrokeStyle(lineWidth: 4, lineCap: .round, lineJoin: .round))
             context.stroke(path, with: .color(.blue), style: StrokeStyle(lineWidth: 2.5, lineCap: .round, lineJoin: .round))
 
             let start = project(first)
@@ -1634,8 +1670,15 @@ private struct RouteThumbnail: View {
             context.fill(Path(ellipseIn: CGRect(x: end.x - 2.5, y: end.y - 2.5, width: 5, height: 5)),
                          with: .color(.red))
         }
-        .frame(width: 92, height: 62)
-        .background(Color.blue.opacity(0.09), in: RoundedRectangle(cornerRadius: 8))
+        .frame(width: Self.size.width, height: Self.size.height)
+        .background {
+            if let snapshot {
+                Image(uiImage: snapshot.image).resizable()
+            } else {
+                Color.blue.opacity(0.09)
+            }
+        }
+        .clipShape(RoundedRectangle(cornerRadius: 8))
         .accessibilityHidden(true)
     }
 }

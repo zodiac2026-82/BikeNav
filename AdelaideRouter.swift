@@ -82,7 +82,7 @@ actor AdelaideRouter {
             case .invalidData:
                 return "BikeNav couldn't read the Adelaide routing data."
             case .outsideArea:
-                return "This trip is outside the Adelaide OSM routing area."
+                return "This trip is outside the Adelaide OSM coverage. Turn off OSM routing to use Apple Maps."
             case .noRoute:
                 return "No OSM cycling route was found in the downloaded area."
             }
@@ -95,7 +95,8 @@ actor AdelaideRouter {
     private var engine: Valhalla?
 
     static func mayCover(_ point: RoutePoint) -> Bool {
-        (-34.98 ... -34.87).contains(point.lat) && (138.55 ... 138.66).contains(point.lon)
+        // Match the published graph's source extract in scripts/build_adelaide.sh.
+        (-35.01 ... -34.84).contains(point.lat) && (138.52 ... 138.70).contains(point.lon)
     }
 
     func routes(
