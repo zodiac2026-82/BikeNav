@@ -15,6 +15,8 @@ targets:
       - BikeNavApp.swift
       - AdelaideRouter.swift
       - BikeRoute.swift
+      - path: Assets.xcassets
+        buildPhase: resources
       - path: VendorLicenses
         buildPhase: resources
     dependencies:
@@ -22,6 +24,7 @@ targets:
         product: Valhalla
     settings:
       base:
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
         PRODUCT_BUNDLE_IDENTIFIER: com.zodiac202682.bikenav
         MARKETING_VERSION: "0.1"
         CURRENT_PROJECT_VERSION: "1"
