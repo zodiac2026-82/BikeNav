@@ -1,0 +1,25 @@
+name: Test native iOS graph builder
+
+on:
+  push:
+    branches: [geofabrik-native-builder]
+    paths:
+      - .github/workflows/geofabrik-native-builder.yml
+      - scripts/test_ios_graph_builder.sh
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  compile:
+    runs-on: macos-26-intel
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install build tools
+        run: brew install cmake ninja pkgconf automake libtool
+
+      - name: Test graph-builder linkage for iPhone
+        run: bash scripts/test_ios_graph_builder.sh "$RUNNER_TEMP/graph-builder"
