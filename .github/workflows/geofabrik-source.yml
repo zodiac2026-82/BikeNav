@@ -3,7 +3,7 @@ name: Test direct Geofabrik extracts
 on:
   push:
     branches: [geofabrik-native-builder]
-    paths: [GeofabrikExtract.swift, Tests/GeofabrikExtractTests.swift, .github/workflows/geofabrik-source.yml]
+    paths: [GeofabrikExtract.swift, Tests/GeofabrikExtractTests.swift, Tests/Fixtures/geofabrik-index.json, .github/workflows/geofabrik-source.yml]
   workflow_dispatch:
 
 permissions:
@@ -16,7 +16,7 @@ jobs:
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
-      - name: Check region selection and PBF download
+      - name: Check region selection from Geofabrik metadata
         run: |
           swiftc GeofabrikExtract.swift Tests/GeofabrikExtractTests.swift -o /tmp/geofabrik-test
-          /tmp/geofabrik-test /tmp/geofabrik-cache
+          /tmp/geofabrik-test Tests/Fixtures/geofabrik-index.json

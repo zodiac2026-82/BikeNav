@@ -45,6 +45,10 @@ struct GeofabrikExtracts {
         let url = URL(string: "https://download.geofabrik.de/index-v1.json")!
         let (data, response) = try await URLSession.shared.data(from: url)
         guard (response as? HTTPURLResponse)?.statusCode == 200 else { throw URLError(.badServerResponse) }
+        return try Self.extracts(covering: windows, in: data)
+    }
+
+    static func extracts(covering windows: [Window], in data: Data) throws -> [Extract?] {
         let features = try JSONDecoder().decode(Index.self, from: data).features
         return windows.map { window in
             features.compactMap { feature -> (Extract, Double)? in
