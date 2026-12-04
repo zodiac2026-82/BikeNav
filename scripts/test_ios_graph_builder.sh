@@ -154,18 +154,12 @@ cmake -G Ninja -S "$work/valhalla-mobile/src" -B "$work/build" \
 # Check the installed archive before compiling the full graph builder.
 spatialite_archive="$work/build/vcpkg_installed/arm64-ios/lib/libspatialite.a"
 xcrun nm -gU "$spatialite_archive" > "$work/spatialite-symbols.txt"
-grep -E ' [Tt] _spatialite_init_ex so it survives link failures.
-if [[ "${2:-}" != configure ]]; then
-  cmake --build "$work/build" --target graph-builder-link-test --parallel "$(sysctl -n hw.ncpu)"
-  file "$work/build/graph-builder-link-test"
-fi
- "$work/spatialite-symbols.txt"
-grep -E ' [Tt] _spatialite_cleanup_ex so it survives link failures.
-if [[ "${2:-}" != configure ]]; then
-  cmake --build "$work/build" --target graph-builder-link-test --parallel "$(sysctl -n hw.ncpu)"
-  file "$work/build/graph-builder-link-test"
-fi
- "$work/spatialite-symbols.txt"
+for symbol in _spatialite_init_ex _spatialite_cleanup_ex; do
+  if ! awk -v symbol="$symbol" '$2 == "T" && $3 == symbol { print; found = 1 } END { exit !found }' "$work/spatialite-symbols.txt"; then
+    echo "SpatiaLite's iOS static archive is missing $symbol" >&2
+    exit 1
+  fi
+done
 
 # CI saves the dependency cache before linking so it survives link failures.
 if [[ "${2:-}" != configure ]]; then
