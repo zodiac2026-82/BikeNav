@@ -53,7 +53,7 @@ actor AdelaideRouter {
         }
     }
 
-    private let remote = URL(string: "https://github.com/zodiac2026-82/BikeNav/releases/download/adelaide-pilot-data-v1/")!
+    private let remote = URL(string: "https://github.com/zodiac2026-82/BikeNav/releases/download/adelaide-pilot-data-v2/")!
     private let cacheLifetime: TimeInterval = 30 * 24 * 60 * 60
     private let fileManager = FileManager.default
     private var engine: Valhalla?
@@ -89,7 +89,7 @@ actor AdelaideRouter {
         decoder.keyDecodingStrategy = .convertFromSnakeCase
         var exclusions = AdelaideExclusions()
         // Search again around new conflicts. Every candidate must pass the same check.
-        for _ in 0..<6 {
+        for _ in 0..<18 {
             try Task.checkCancellation()
             var request: [String: Any] = [
                 "locations": [["lat": start.lat, "lon": start.lon], ["lat": end.lat, "lon": end.lon]],
@@ -156,6 +156,7 @@ actor AdelaideRouter {
             let expiryFile = current.appendingPathComponent("downloadedAt")
             if let rawDate = try? String(contentsOf: expiryFile, encoding: .utf8),
                let timestamp = Double(rawDate), Date().timeIntervalSince1970 - timestamp < cacheLifetime,
+               (try? String(contentsOf: current.appendingPathComponent("schema"), encoding: .utf8)) == "2",
                fileManager.fileExists(atPath: current.appendingPathComponent("adelaide-tiles.tar").path),
                fileManager.fileExists(atPath: current.appendingPathComponent("adelaide-crossings.json").path) {
                 return current
@@ -166,7 +167,7 @@ actor AdelaideRouter {
         let (manifestBytes, response) = try await URLSession.shared.data(from: manifestLocation)
         guard (response as? HTTPURLResponse)?.statusCode == 200 else { throw PilotError.unavailable }
         let manifest = try JSONDecoder().decode(Manifest.self, from: manifestBytes)
-        guard manifest.schema == 1 else { throw PilotError.invalidData }
+        guard manifest.schema == 2 else { throw PilotError.invalidData }
 
         let name = UUID().uuidString
         let staging = root.appendingPathComponent(name, isDirectory: true)
@@ -176,6 +177,9 @@ actor AdelaideRouter {
             try await download("adelaide-crossings.json", expected: manifest.crossings.sha256, to: staging)
             try String(Date().timeIntervalSince1970).write(
                 to: staging.appendingPathComponent("downloadedAt"), atomically: true, encoding: .utf8
+            )
+            try String(manifest.schema).write(
+                to: staging.appendingPathComponent("schema"), atomically: true, encoding: .utf8
             )
             try name.write(to: pointer, atomically: true, encoding: .utf8)
             return staging

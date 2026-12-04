@@ -31,6 +31,7 @@ struct CrossingData: Decodable {
     struct Road: Decodable {
         let points: [RoutePoint]
         let signals: [Int]
+        let junctions: [Int]
     }
 
     let bounds: [Double]
@@ -52,6 +53,7 @@ struct AdelaideCrossings {
         let start: RoutePoint
         let end: RoutePoint
         let signals: [RoutePoint]
+        let junctions: [RoutePoint]
 
         func offset(of point: RoutePoint) -> Double {
             let dx = end.x - start.x
@@ -74,9 +76,10 @@ struct AdelaideCrossings {
     init(data: CrossingData) {
         for road in data.roads {
             let signals = road.signals.compactMap { road.points.indices.contains($0) ? road.points[$0] : nil }
+            let junctions = road.junctions.compactMap { road.points.indices.contains($0) ? road.points[$0] : nil }
             for (a, b) in zip(road.points, road.points.dropFirst()) where a.distance(to: b) > 0.25 {
                 let index = segments.count
-                segments.append(Segment(start: a, end: b, signals: signals))
+                segments.append(Segment(start: a, end: b, signals: signals, junctions: junctions))
                 for cell in Self.coveredCells(a, b) {
                     cells[cell, default: []].append(index)
                 }
@@ -117,7 +120,9 @@ struct AdelaideCrossings {
                         lat: previous.point.lat + (point.lat - previous.point.lat) * fraction,
                         lon: previous.point.lon + (point.lon - previous.point.lon) * fraction
                     )
+                    // A geometric overlap alone can be a bridge or tunnel.
                     if segment.contains(hit),
+                       segment.junctions.contains(where: { $0.distance(to: hit) <= 2 }),
                        !segment.signals.contains(where: { $0.distance(to: hit) <= 3 }),
                        !conflicts.contains(where: { $0.distance(to: hit) <= 4 }) {
                         conflicts.append(hit)
@@ -140,7 +145,7 @@ struct AdelaideCrossings {
 }
 
 struct AdelaideExclusions {
-    private static let maxPolygons = 80
+    private static let maxPolygons = 160
     private static let closedRingVertexCount = 5
     private var points: [RoutePoint] = []
 

@@ -31,6 +31,8 @@ jobs:
           echo "PATH=/usr/bin:$PATH" >> "$GITHUB_ENV"
 
       - name: Build and check the Adelaide extract
+        env:
+          ADELAIDE_BASE_RELEASE: https://github.com/zodiac2026-82/BikeNav/releases/download/adelaide-pilot-data-v1
         run: bash scripts/build_adelaide.sh "$RUNNER_TEMP/adelaide"
 
       - name: Upload data package
@@ -48,9 +50,9 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          tag=adelaide-pilot-data-v1
+          tag=adelaide-pilot-data-v2
           if gh release view "$tag" >/dev/null 2>&1; then
-            echo "The v1 pilot download is already published."
+            echo "The v2 pilot download is already published."
             exit 0
           fi
           data="$RUNNER_TEMP/adelaide"
@@ -60,5 +62,5 @@ jobs:
             "$data/adelaide-crossings.json" \
             "$data/adelaide-source.osm.pbf" \
             --target "$GITHUB_SHA" --prerelease --latest=false \
-            --title "Adelaide routing pilot data" \
+            --title "Adelaide routing pilot data v2" \
             --notes "© OpenStreetMap contributors. Data and derived routing files are available under the [Open Database License](https://www.openstreetmap.org/copyright). The corresponding OSM extract is attached. Build scripts are in the tagged commit. This experimental package has limited geographic and crossing coverage."

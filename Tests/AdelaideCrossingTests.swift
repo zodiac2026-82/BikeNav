@@ -12,10 +12,10 @@ struct AdelaideCrossingTests {
         let south = RoutePoint(lat: -34.931, lon: 138.600)
         let bounds = [-34.98, 138.55, -34.87, 138.66]
 
-        func index(_ signals: [Int]) -> AdelaideCrossings {
+        func index(_ signals: [Int], junctions: [Int] = [1]) -> AdelaideCrossings {
             AdelaideCrossings(data: CrossingData(
                 bounds: bounds,
-                roads: [.init(points: [west, centre, east], signals: signals)]
+                roads: [.init(points: [west, centre, east], signals: signals, junctions: junctions)]
             ))
         }
 
@@ -27,14 +27,16 @@ struct AdelaideCrossingTests {
         precondition(unsignalised.conflicts(in: [west, centre, east]).isEmpty)
         precondition(index([1]).conflicts(in: [south, centre, north]).isEmpty)
         precondition(index([0]).conflicts(in: [south, centre, north]).count == 1)
+        precondition(index([], junctions: []).conflicts(in: [south, centre, north]).isEmpty)
 
         let divided = AdelaideCrossings(data: CrossingData(
             bounds: bounds,
             roads: [
-                .init(points: [west, centre, east], signals: [1]),
+                .init(points: [west, centre, east], signals: [1], junctions: [1]),
                 .init(
                     points: [138.599, 138.600, 138.601].map { RoutePoint(lat: -34.9302, lon: $0) },
-                    signals: []
+                    signals: [],
+                    junctions: [1]
                 )
             ]
         ))
@@ -51,7 +53,7 @@ struct AdelaideCrossingTests {
         precondition((config?["mjolnir"] as? [String: Any])?["tile_extract"] as? String == "adelaide-tiles.tar")
         let vertexLimit = limits?["max_exclude_polygons_vertices"] as? Int ?? 0
 
-        let points = (0..<90).map { RoutePoint(lat: -34.93, lon: 138.56 + Double($0) / 10_000) }
+        let points = (0..<170).map { RoutePoint(lat: -34.93, lon: 138.56 + Double($0) / 10_000) }
         var exclusions = AdelaideExclusions()
         let addedInitial = exclusions.add(Array(points.prefix(30)))
         precondition(addedInitial)
