@@ -497,24 +497,15 @@ struct ContentView: View {
                 .disabled(calculating)
             }
 
-            Button {
-                Task { await calculateRoute() }
-            } label: {
-                HStack(spacing: 6) {
-                    if calculating {
-                        ProgressView().tint(.white)
-                    } else {
-                        Image(systemName: "bicycle")
-                    }
-                    Text(calculating ? routeProgress : "Preview route")
+            ViewThatFits(in: .horizontal) {
+                HStack(spacing: 10) {
+                    routePlanningActions
                 }
-                .font(.subheadline.weight(.semibold))
-                .padding(.horizontal, 8)
+                VStack(alignment: .leading, spacing: 6) {
+                    routePlanningActions
+                }
             }
-            .buttonStyle(.borderedProminent)
-            .controlSize(.small)
-            .disabled(calculating || destinationText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-            .frame(maxWidth: .infinity)
+            .frame(maxWidth: .infinity, alignment: .leading)
 
             if gps.location == nil && !hasCustomStart && focusedAddress == nil {
                 Label("No GPS yet. Preview uses central Adelaide.", systemImage: "location.slash")
@@ -528,6 +519,34 @@ struct ContentView: View {
     }
 
     @ViewBuilder
+    private var routePlanningActions: some View {
+        previewRouteButton
+        if focusedAddress == nil && !routeOptions.isEmpty {
+            routeDetailsButton
+        }
+    }
+
+    private var previewRouteButton: some View {
+        Button {
+            Task { await calculateRoute() }
+        } label: {
+            HStack(spacing: 6) {
+                if calculating {
+                    ProgressView().tint(.white)
+                } else {
+                    Image(systemName: "bicycle")
+                }
+                Text(calculating ? routeProgress : "Preview route")
+            }
+            .font(.subheadline.weight(.semibold))
+            .padding(.horizontal, 8)
+        }
+        .buttonStyle(.borderedProminent)
+        .controlSize(.small)
+        .disabled(calculating || destinationText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+    }
+
+    @ViewBuilder
     private var routingPreferences: some View {
         compactToggle("OSM routing", isOn: $useOSMRouting)
             .accessibilityHint("OpenStreetMap routing is available in Adelaide")
@@ -535,7 +554,7 @@ struct ContentView: View {
     }
 
     private func compactToggle(_ title: String, isOn: Binding<Bool>) -> some View {
-        HStack(spacing: 3) {
+        HStack(spacing: 10) {
             Button {
                 isOn.wrappedValue.toggle()
             } label: {
@@ -549,7 +568,7 @@ struct ContentView: View {
                 .labelsHidden()
                 .toggleStyle(.switch)
                 .scaleEffect(0.76, anchor: .trailing)
-                .frame(width: 42, height: 33, alignment: .trailing)
+                .frame(width: 52, height: 33, alignment: .trailing)
         }
     }
 
@@ -811,17 +830,7 @@ struct ContentView: View {
                     .foregroundStyle(.orange)
             }
 
-            ViewThatFits(in: .horizontal) {
-                HStack(spacing: 12) {
-                    routeEstimate(route)
-                    Spacer(minLength: 0)
-                    routeDetailsButton
-                }
-                VStack(alignment: .leading, spacing: 4) {
-                    routeEstimate(route)
-                    routeDetailsButton
-                }
-            }
+            routeEstimate(route)
 
             if route.hasHighways == true {
                 Label("Includes highways", systemImage: "exclamationmark.triangle")
@@ -857,10 +866,12 @@ struct ContentView: View {
     }
 
     private var routeDetailsButton: some View {
-        Button(routeOptions.count > 1 ? "Compare \(routeOptions.count) routes" : "Route details") {
+        Button(routeOptions.count > 1 ? "Alternative routes" : "Route details") {
             showingRouteDetails = true
         }
-        .font(.subheadline)
+        .font(.subheadline.weight(.semibold))
+        .buttonStyle(.bordered)
+        .controlSize(.small)
         .fixedSize(horizontal: true, vertical: false)
     }
 
@@ -921,7 +932,7 @@ struct ContentView: View {
                     .buttonStyle(.plain)
                 }
             }
-            .navigationTitle(routeOptions.count > 1 ? "Compare routes" : "Route details")
+            .navigationTitle(routeOptions.count > 1 ? "Alternative routes" : "Route details")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .confirmationAction) {
