@@ -3,7 +3,7 @@ name: Build BikeNav IPA
 on:
   workflow_dispatch:
   push:
-    branches: [main]
+    branches: [main, adelaide-routing-pilot]
 
 permissions:
   contents: read
@@ -11,14 +11,22 @@ permissions:
 jobs:
   build:
     runs-on: macos-26-intel
-    timeout-minutes: 20
+    timeout-minutes: 25
     steps:
       - uses: actions/checkout@v4
+
+      - name: Check crossing detection
+        run: |
+          swiftc AdelaideCrossings.swift Tests/AdelaideCrossingTests.swift -o "$RUNNER_TEMP/crossing-tests"
+          "$RUNNER_TEMP/crossing-tests"
 
       - name: Generate Xcode project
         run: |
           xcodebuild -version
           brew install xcodegen
+          mkdir -p VendorLicenses
+          curl -fsSL --retry 3 https://raw.githubusercontent.com/Rallista/valhalla-mobile/0.6.6/LICENSE.md -o VendorLicenses/Valhalla-Mobile.txt
+          curl -fsSL --retry 3 https://raw.githubusercontent.com/valhalla/valhalla/3.9.2/LICENSE.md -o VendorLicenses/Valhalla.txt
           xcodegen generate
 
       - name: Build unsigned iOS app

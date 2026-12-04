@@ -145,16 +145,19 @@ struct ContentView: View {
     @State private var destinationText = ""
     @State private var destination: MKMapItem?
 
-    @State private var route: MKRoute?
-    @State private var routeOptions: [MKRoute] = []
+    @State private var route: BikeRoute?
+    @State private var routeOptions: [BikeRoute] = []
     @State private var selectedRouteIndex = 0
     @State private var showingRouteDetails = false
     @AppStorage("avoidHighways") private var avoidHighways = false
-    @State private var steps: [MKRoute.Step] = []
+    @State private var steps: [BikeRoute.Step] = []
+    @State private var adelaideRouter = AdelaideRouter()
+    @AppStorage("useAdelaidePilot") private var useAdelaidePilot = false
     @State private var currentStep = 0
 
     @State private var navigating = false
     @State private var calculating = false
+    @State private var routeProgress = "Calculating..."
     @State private var arrived = false
     @State private var demoRoute = false
     @State private var didCenter = false
@@ -283,10 +286,10 @@ struct ContentView: View {
             routeDetails
         }
         .onChange(of: avoidHighways) {
-            guard !calculating, route != nil, let destination else { return }
-            Task {
-                await calculateRoute(resolvedDestination: destination)
-            }
+            refreshPreview()
+        }
+        .onChange(of: useAdelaidePilot) {
+            refreshPreview()
         }
         .onChange(of: navigating) { _, active in
 
@@ -377,9 +380,18 @@ struct ContentView: View {
             .clipShape(RoundedRectangle(cornerRadius: 10))
 
             if !destinationFocused {
-                Toggle("Avoid highways", isOn: $avoidHighways)
-                    .font(.subheadline)
-                    .disabled(calculating)
+                VStack(alignment: .leading, spacing: 6) {
+                    Toggle("Adelaide crossing pilot", isOn: $useAdelaidePilot)
+                    Toggle(useAdelaidePilot ? "Prefer quieter roads" : "Avoid highways",
+                           isOn: $avoidHighways)
+                    if useAdelaidePilot {
+                        Text("Uses mapped signals to screen wide-road crossings. Downloads local routing data on first use and refreshes after 30 days.")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+                .font(.subheadline)
+                .disabled(calculating)
             }
 
             Button {
@@ -401,7 +413,7 @@ struct ContentView: View {
 
                     Text(
                         calculating
-                        ? "Calculating..."
+                        ? routeProgress
                         : "Preview route"
                     )
                 }
@@ -487,7 +499,7 @@ struct ContentView: View {
 
     // MARK: - Route Preview
 
-    private func routePreview(_ route: MKRoute) -> some View {
+    private func routePreview(_ route: BikeRoute) -> some View {
 
         VStack(alignment: .leading, spacing: 12) {
 
@@ -537,9 +549,15 @@ struct ContentView: View {
                 }
             }
 
-            if route.hasHighways {
+            if route.hasHighways == true {
                 Label("Includes highways", systemImage: "exclamationmark.triangle")
                     .font(.subheadline)
+            }
+
+            if route.usesOpenStreetMap {
+                Link("Routing data © OpenStreetMap contributors",
+                     destination: URL(string: "https://www.openstreetmap.org/copyright")!)
+                    .font(.caption)
             }
 
             Button(routeOptions.count > 1 ? "Compare \(routeOptions.count) routes" : "Route details") {
@@ -614,7 +632,9 @@ struct ContentView: View {
                                 }
                             }
 
-                            Text(option.hasHighways ? "Includes highways" : "No highways reported")
+                            if let hasHighways = option.hasHighways {
+                                Text(hasHighways ? "Includes highways" : "No highways reported")
+                            }
 
                             ForEach(Array(option.advisoryNotices.enumerated()), id: \.offset) { _, notice in
                                 Label(notice, systemImage: "exclamationmark.triangle")
@@ -741,6 +761,13 @@ struct ContentView: View {
 
     // MARK: - Calculate Bicycle Route
 
+    private func refreshPreview() {
+        guard !calculating, route != nil, let destination else { return }
+        Task {
+            await calculateRoute(resolvedDestination: destination)
+        }
+    }
+
     private func calculateRoute(
         completion: MKLocalSearchCompletion? = nil,
         resolvedDestination: MKMapItem? = nil
@@ -750,6 +777,7 @@ struct ContentView: View {
         guard !calculating, resolvedDestination != nil || completion != nil || !query.isEmpty else { return }
 
         calculating = true
+        routeProgress = "Calculating..."
         destinationFocused = false
         autocomplete.clear()
         if let completion {
@@ -807,6 +835,19 @@ struct ContentView: View {
 
             destination = target
 
+            if useAdelaidePilot {
+                let coordinate = target.location.coordinate
+                routeProgress = "Preparing Adelaide route..."
+                let pilotRoute = try await adelaideRouter.route(
+                    from: RoutePoint(lat: startCoordinate.latitude, lon: startCoordinate.longitude),
+                    to: RoutePoint(lat: coordinate.latitude, lon: coordinate.longitude),
+                    avoidHighways: avoidHighways
+                )
+                routeOptions = [pilotRoute]
+                selectRoute(pilotRoute)
+                return
+            }
+
             // Create directions request
 
             let source = MKMapItem(
@@ -838,9 +879,9 @@ struct ContentView: View {
                 return
             }
 
-            routeOptions = response.routes
+            routeOptions = response.routes.map(BikeRoute.init(apple:))
             selectedRouteIndex = avoidHighways
-                ? routeOptions.firstIndex { !$0.hasHighways } ?? 0
+                ? routeOptions.firstIndex { $0.hasHighways == false } ?? 0
                 : 0
             selectRoute(routeOptions[selectedRouteIndex])
 
@@ -852,11 +893,9 @@ struct ContentView: View {
     }
 
 
-    private func selectRoute(_ selected: MKRoute) {
+    private func selectRoute(_ selected: BikeRoute) {
         route = selected
-        steps = selected.steps.filter {
-            !$0.instructions.isEmpty && $0.polyline.pointCount > 0
-        }
+        steps = selected.steps
         currentStep = 0
         distanceToStep = 0
         arrived = false
@@ -964,25 +1003,10 @@ struct ContentView: View {
     // MARK: - Distance to Navigation Step
 
     private func distanceToEnd(
-        of step: MKRoute.Step,
+        of step: BikeRoute.Step,
         from location: CLLocation
     ) -> Double {
-
-        let polyline = step.polyline
-
-        guard polyline.pointCount > 0 else {
-            return 0
-        }
-
-        let coordinate = polyline.points()[
-            polyline.pointCount - 1
-        ].coordinate
-
-        let endpoint = CLLocation(
-            latitude: coordinate.latitude,
-            longitude: coordinate.longitude
-        )
-
+        let endpoint = CLLocation(latitude: step.end.latitude, longitude: step.end.longitude)
         return location.distance(from: endpoint)
     }
 
