@@ -164,5 +164,7 @@ done
 # CI saves the dependency cache before linking so it survives link failures.
 if [[ "${2:-}" != configure ]]; then
   cmake --build "$work/build" --target graph-builder-link-test --parallel "$(sysctl -n hw.ncpu)"
-  file "$work/build/graph-builder-link-test"
+  executable="$work/build/graph-builder-link-test.app/graph-builder-link-test"
+  test -x "$executable"
+  file "$executable"
 fi

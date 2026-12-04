@@ -52,4 +52,6 @@ jobs:
       - name: Link graph-builder test for iPhone
         run: |
           cmake --build "$RUNNER_TEMP/graph-builder/build" --target graph-builder-link-test --parallel "$(sysctl -n hw.ncpu)"
-          file "$RUNNER_TEMP/graph-builder/build/graph-builder-link-test"
+          executable="$RUNNER_TEMP/graph-builder/build/graph-builder-link-test.app/graph-builder-link-test"
+          test -x "$executable"
+          file "$executable"
