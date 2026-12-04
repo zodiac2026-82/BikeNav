@@ -15,7 +15,8 @@ git clone --depth 1 --branch 0.6.6 --recurse-submodules --shallow-submodules \
 mkdir -p "$work/overlay-ports"
 cp -R "$work/vcpkg/ports/libspatialite" "$work/overlay-ports/libspatialite"
 cp -R "$work/vcpkg/ports/proj" "$work/overlay-ports/proj"
-python3 - "$work/valhalla-mobile/src" "$work/overlay-ports/libspatialite/vcpkg.json" "$work/overlay-ports/proj/vcpkg.json" <<'PY'
+cp -R "$work/vcpkg/ports/luajit" "$work/overlay-ports/luajit"
+python3 - "$work/valhalla-mobile/src" "$work/overlay-ports/libspatialite/vcpkg.json" "$work/overlay-ports/proj/vcpkg.json" "$work/overlay-ports/luajit" <<'PY'
 import json
 from pathlib import Path
 import sys
@@ -34,6 +35,26 @@ proj_path = Path(sys.argv[3])
 proj = json.loads(proj_path.read_text())
 proj["default-features"] = []
 proj_path.write_text(json.dumps(proj, indent=2))
+
+# The stock vcpkg host generator hardcodes JIT-enabled ARM64 bytecode tables.
+# This probe targets iOS, where LuaJIT compiles in interpreter-only mode.
+lua_port = Path(sys.argv[4])
+lua_config_path = lua_port / "configure"
+lua_config = lua_config_path.read_text()
+flag_line = next(line for line in lua_config.splitlines() if line.startswith("TARGET_TESTARCH_arm64 ="))
+assert "TARGET_TESTARCH_COMMON_64" in flag_line
+lua_config = lua_config.replace(flag_line, flag_line.replace(
+    r"\$(TARGET_TESTARCH_COMMON_64)",
+    "'LJ_LE 1' 'LJ_HASFFI 1' 'LJ_ARCH_HASFPU 1' 'LJ_ABI_SOFTFP 0' 'LJ_ARCH_BITS 64' 'LJ_TARGET_GC64 1'",
+))
+assert flag_line not in lua_config
+build_line = next(line for line in lua_config.splitlines() if "BUILDVM_T=host/buildvm-" in line)
+lua_config_path.write_text(lua_config.replace(build_line, build_line.replace("BUILDVM_T=", "TARGET_SYS=iOS BUILDVM_T=")))
+lua_portfile = lua_port / "portfile.cmake"
+portfile = lua_portfile.read_text()
+assert 'string(APPEND dasm_archs " arm64 x64")' in portfile
+lua_portfile.write_text(portfile.replace('string(APPEND dasm_archs " arm64 x64")',
+                                        'string(APPEND dasm_archs " arm64")'))
 
 manifest_path = source / "vcpkg.json"
 manifest = json.loads(manifest_path.read_text())
