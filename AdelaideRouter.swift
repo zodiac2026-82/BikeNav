@@ -4,13 +4,17 @@ import MapKit
 import Valhalla
 import ValhallaConfigModels
 
+struct RoutePoint {
+    let lat: Double
+    let lon: Double
+}
+
 actor AdelaideRouter {
     private struct Manifest: Decodable {
         struct Asset: Decodable { let sha256: String }
 
         let schema: Int
         let graph: Asset
-        let crossings: Asset
     }
 
     private struct Response: Decodable {
@@ -30,10 +34,15 @@ actor AdelaideRouter {
             let summary: Summary
             let legs: [Leg]
         }
+        struct Alternate: Decodable {
+            let trip: Trip
+        }
+
         let trip: Trip
+        let alternates: [Alternate]?
     }
 
-    enum PilotError: LocalizedError {
+    enum RoutingError: LocalizedError {
         case unavailable
         case invalidData
         case outsideArea
@@ -46,9 +55,9 @@ actor AdelaideRouter {
             case .invalidData:
                 return "BikeNav couldn't read the Adelaide routing data."
             case .outsideArea:
-                return "This trip is outside the Adelaide pilot area."
+                return "This trip is outside the Adelaide OSM routing area."
             case .noRoute:
-                return "No route meeting the pilot crossing rule was found in the downloaded area."
+                return "No OSM cycling route was found in the downloaded area."
             }
         }
     }
@@ -57,86 +66,74 @@ actor AdelaideRouter {
     private let cacheLifetime: TimeInterval = 30 * 24 * 60 * 60
     private let fileManager = FileManager.default
     private var engine: Valhalla?
-    private var index: AdelaideCrossings?
-    private var crossingData: CrossingData?
     private var loadedDirectory: URL?
 
     static func mayCover(_ point: RoutePoint) -> Bool {
         (-34.98 ... -34.87).contains(point.lat) && (138.55 ... 138.66).contains(point.lon)
     }
 
-    func route(from start: RoutePoint, to end: RoutePoint, avoidHighways: Bool) async throws -> BikeRoute {
-        guard Self.mayCover(start), Self.mayCover(end) else { throw PilotError.outsideArea }
+    func routes(from start: RoutePoint, to end: RoutePoint, preferQuieterRoads: Bool) async throws -> [BikeRoute] {
+        guard Self.mayCover(start), Self.mayCover(end) else { throw RoutingError.outsideArea }
         let directory = try await files()
         if directory != loadedDirectory {
-            let data = try JSONDecoder().decode(
-                CrossingData.self,
-                from: Data(contentsOf: directory.appendingPathComponent("adelaide-crossings.json"))
-            )
             let config = try ValhallaConfig(tileExtractTar: directory.appendingPathComponent("adelaide-tiles.tar"))
-            let settings = try AdelaideExclusions.configuring(JSONEncoder().encode(config))
-            let configURL = directory.appendingPathComponent("valhalla-config.json")
-            try settings.write(to: configURL, options: .atomic)
-            engine = try Valhalla(configPath: configURL.path)
-            index = AdelaideCrossings(data: data)
-            crossingData = data
+            engine = try Valhalla(config)
             loadedDirectory = directory
             removeOldDownloads(except: directory)
         }
-        guard let engine, let index, let crossingData else { throw PilotError.invalidData }
+        guard let engine else { throw RoutingError.invalidData }
+        try Task.checkCancellation()
+
+        var request: [String: Any] = [
+            "locations": [["lat": start.lat, "lon": start.lon], ["lat": end.lat, "lon": end.lon]],
+            "costing": "bicycle",
+            "units": "kilometers",
+            "alternates": 2
+        ]
+        if preferQuieterRoads {
+            request["costing_options"] = ["bicycle": ["use_roads": 0]]
+        }
+
+        let payload = try JSONSerialization.data(withJSONObject: request)
+        let reply: String
+        do {
+            reply = try engine.route(rawRequest: String(decoding: payload, as: UTF8.self))
+        } catch let error as ValhallaError {
+            if case let .valhallaError(code, _) = error, [170, 171, 442].contains(code) {
+                throw RoutingError.noRoute
+            }
+            throw error
+        }
 
         let decoder = JSONDecoder()
         decoder.keyDecodingStrategy = .convertFromSnakeCase
-        var exclusions = AdelaideExclusions()
-        // Search again around new conflicts. Every candidate must pass the same check.
-        for _ in 0..<18 {
-            try Task.checkCancellation()
-            var request: [String: Any] = [
-                "locations": [["lat": start.lat, "lon": start.lon], ["lat": end.lat, "lon": end.lon]],
-                "costing": "bicycle",
-                "units": "kilometers"
-            ]
-            if avoidHighways {
-                request["costing_options"] = ["bicycle": ["use_roads": 0]]
+        let response = try decoder.decode(Response.self, from: Data(reply.utf8))
+        let trips = [response.trip] + (response.alternates ?? []).map(\.trip)
+        var shapes = Set<[String]>()
+        return try trips.filter { trip in
+            shapes.insert(trip.legs.map(\.shape)).inserted
+        }.prefix(3).map(makeRoute)
+    }
+
+    private func makeRoute(_ trip: Response.Trip) throws -> BikeRoute {
+        var points: [RoutePoint] = []
+        var steps: [BikeRoute.Step] = []
+        for leg in trip.legs {
+            let line = try Self.decodeShape(leg.shape)
+            guard !line.isEmpty else { throw RoutingError.invalidData }
+            points.append(contentsOf: line)
+            for maneuver in leg.maneuvers where !maneuver.instruction.isEmpty {
+                guard line.indices.contains(maneuver.endShapeIndex) else { throw RoutingError.invalidData }
+                let point = line[maneuver.endShapeIndex]
+                steps.append(BikeRoute.Step(
+                    instructions: maneuver.instruction,
+                    end: CLLocationCoordinate2D(latitude: point.lat, longitude: point.lon)
+                ))
             }
-            if !exclusions.polygons.isEmpty {
-                request["exclude_polygons"] = exclusions.polygons
-            }
-            let payload = try JSONSerialization.data(withJSONObject: request)
-            let reply: String
-            do {
-                reply = try engine.route(rawRequest: String(decoding: payload, as: UTF8.self))
-            } catch let error as ValhallaError {
-                if case let .valhallaError(code, _) = error, [170, 171, 442].contains(code) {
-                    throw PilotError.noRoute
-                }
-                throw error
-            }
-            let trip = try decoder.decode(Response.self, from: Data(reply.utf8)).trip
-            var points: [RoutePoint] = []
-            var steps: [BikeRoute.Step] = []
-            for leg in trip.legs {
-                let line = try Self.decodeShape(leg.shape)
-                guard !line.isEmpty else { throw PilotError.invalidData }
-                points.append(contentsOf: line)
-                for maneuver in leg.maneuvers where !maneuver.instruction.isEmpty {
-                    guard line.indices.contains(maneuver.endShapeIndex) else { throw PilotError.invalidData }
-                    let point = line[maneuver.endShapeIndex]
-                    steps.append(BikeRoute.Step(
-                        instructions: maneuver.instruction,
-                        end: CLLocationCoordinate2D(latitude: point.lat, longitude: point.lon)
-                    ))
-                }
-            }
-            guard points.count >= 2, points.allSatisfy(crossingData.contains) else { throw PilotError.outsideArea }
-            let conflicts = index.conflicts(in: points)
-            if conflicts.isEmpty {
-                return BikeRoute(distance: trip.summary.length * 1000,
-                                 expectedTravelTime: trip.summary.time, points: points, steps: steps)
-            }
-            guard exclusions.add(conflicts) else { break }
         }
-        throw PilotError.noRoute
+        guard points.count >= 2 else { throw RoutingError.invalidData }
+        return BikeRoute(distance: trip.summary.length * 1000,
+                         expectedTravelTime: trip.summary.time, points: points, steps: steps)
     }
 
     private var cacheRoot: URL {
@@ -157,24 +154,22 @@ actor AdelaideRouter {
             if let rawDate = try? String(contentsOf: expiryFile, encoding: .utf8),
                let timestamp = Double(rawDate), Date().timeIntervalSince1970 - timestamp < cacheLifetime,
                (try? String(contentsOf: current.appendingPathComponent("schema"), encoding: .utf8)) == "2",
-               fileManager.fileExists(atPath: current.appendingPathComponent("adelaide-tiles.tar").path),
-               fileManager.fileExists(atPath: current.appendingPathComponent("adelaide-crossings.json").path) {
+               fileManager.fileExists(atPath: current.appendingPathComponent("adelaide-tiles.tar").path) {
                 return current
             }
         }
 
         let manifestLocation = remote.appendingPathComponent("adelaide-manifest.json")
         let (manifestBytes, response) = try await URLSession.shared.data(from: manifestLocation)
-        guard (response as? HTTPURLResponse)?.statusCode == 200 else { throw PilotError.unavailable }
+        guard (response as? HTTPURLResponse)?.statusCode == 200 else { throw RoutingError.unavailable }
         let manifest = try JSONDecoder().decode(Manifest.self, from: manifestBytes)
-        guard manifest.schema == 2 else { throw PilotError.invalidData }
+        guard manifest.schema == 2 else { throw RoutingError.invalidData }
 
         let name = UUID().uuidString
         let staging = root.appendingPathComponent(name, isDirectory: true)
         try fileManager.createDirectory(at: staging, withIntermediateDirectories: false)
         do {
             try await download("adelaide-tiles.tar", expected: manifest.graph.sha256, to: staging)
-            try await download("adelaide-crossings.json", expected: manifest.crossings.sha256, to: staging)
             try String(Date().timeIntervalSince1970).write(
                 to: staging.appendingPathComponent("downloadedAt"), atomically: true, encoding: .utf8
             )
@@ -191,7 +186,7 @@ actor AdelaideRouter {
 
     private func download(_ file: String, expected: String, to directory: URL) async throws {
         let (temporary, response) = try await URLSession.shared.download(from: remote.appendingPathComponent(file))
-        guard (response as? HTTPURLResponse)?.statusCode == 200 else { throw PilotError.unavailable }
+        guard (response as? HTTPURLResponse)?.statusCode == 200 else { throw RoutingError.unavailable }
 
         let handle = try FileHandle(forReadingFrom: temporary)
         defer { try? handle.close() }
@@ -201,7 +196,7 @@ actor AdelaideRouter {
             hash.update(data: bytes)
         }
         let checksum = hash.finalize().map { String(format: "%02x", $0) }.joined()
-        guard checksum == expected else { throw PilotError.invalidData }
+        guard checksum == expected else { throw RoutingError.invalidData }
         try fileManager.moveItem(at: temporary, to: directory.appendingPathComponent(file))
     }
 
@@ -226,19 +221,19 @@ actor AdelaideRouter {
             var value = 0
             var shift = 0
             while true {
-                guard (63...126).contains(next), shift <= 30 else { throw PilotError.invalidData }
+                guard (63...126).contains(next), shift <= 30 else { throw RoutingError.invalidData }
                 let chunk = Int(next) - 63
                 value |= (chunk & 31) << shift
                 if chunk < 32 { return value & 1 == 0 ? value >> 1 : ~(value >> 1) }
                 shift += 5
-                guard let following = iterator.next() else { throw PilotError.invalidData }
+                guard let following = iterator.next() else { throw RoutingError.invalidData }
                 next = following
             }
         }
 
         while let first = iterator.next() {
             latitude += try delta(startingWith: first)
-            guard let next = iterator.next() else { throw PilotError.invalidData }
+            guard let next = iterator.next() else { throw RoutingError.invalidData }
             longitude += try delta(startingWith: next)
             points.append(RoutePoint(lat: Double(latitude) / 1_000_000, lon: Double(longitude) / 1_000_000))
         }

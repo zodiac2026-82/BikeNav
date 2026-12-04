@@ -152,7 +152,7 @@ struct ContentView: View {
     @AppStorage("avoidHighways") private var avoidHighways = false
     @State private var steps: [BikeRoute.Step] = []
     @State private var adelaideRouter = AdelaideRouter()
-    @AppStorage("useAdelaidePilot") private var useAdelaidePilot = false
+    @AppStorage("useAdelaidePilot") private var useOSMRouting = false
     @State private var currentStep = 0
 
     @State private var navigating = false
@@ -288,7 +288,7 @@ struct ContentView: View {
         .onChange(of: avoidHighways) {
             refreshPreview()
         }
-        .onChange(of: useAdelaidePilot) {
+        .onChange(of: useOSMRouting) {
             refreshPreview()
         }
         .onChange(of: navigating) { _, active in
@@ -381,11 +381,11 @@ struct ContentView: View {
 
             if !destinationFocused {
                 VStack(alignment: .leading, spacing: 6) {
-                    Toggle("Adelaide crossing pilot", isOn: $useAdelaidePilot)
-                    Toggle(useAdelaidePilot ? "Prefer quieter roads" : "Avoid highways",
+                    Toggle("OSM routing", isOn: $useOSMRouting)
+                    Toggle(useOSMRouting ? "Prefer quieter roads" : "Avoid highways",
                            isOn: $avoidHighways)
-                    if useAdelaidePilot {
-                        Text("Uses mapped signals to screen wide-road crossings. Downloads local routing data on first use and refreshes after 30 days.")
+                    if useOSMRouting {
+                        Text("Uses downloaded OpenStreetMap data for cycling routes in Adelaide.")
                             .font(.caption)
                             .foregroundStyle(.secondary)
                     }
@@ -835,16 +835,20 @@ struct ContentView: View {
 
             destination = target
 
-            if useAdelaidePilot {
+            if useOSMRouting {
                 let coordinate = target.location.coordinate
                 routeProgress = "Preparing Adelaide route..."
-                let pilotRoute = try await adelaideRouter.route(
+                let osmRoutes = try await adelaideRouter.routes(
                     from: RoutePoint(lat: startCoordinate.latitude, lon: startCoordinate.longitude),
                     to: RoutePoint(lat: coordinate.latitude, lon: coordinate.longitude),
-                    avoidHighways: avoidHighways
+                    preferQuieterRoads: avoidHighways
                 )
-                routeOptions = [pilotRoute]
-                selectRoute(pilotRoute)
+                guard let first = osmRoutes.first else {
+                    errorMessage = "No OSM cycling route available."
+                    return
+                }
+                routeOptions = osmRoutes
+                selectRoute(first)
                 return
             }
 

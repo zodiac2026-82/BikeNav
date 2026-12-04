@@ -31,7 +31,7 @@ struct BikeRoute {
     }
 
     init(distance: Double, expectedTravelTime: TimeInterval, points: [RoutePoint], steps: [Step]) {
-        name = "Adelaide pilot"
+        name = ""
         self.distance = distance
         self.expectedTravelTime = expectedTravelTime
         let coordinates = points.map { CLLocationCoordinate2D(latitude: $0.lat, longitude: $0.lon) }

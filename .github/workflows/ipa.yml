@@ -15,11 +15,6 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Check crossing detection
-        run: |
-          swiftc AdelaideCrossings.swift Tests/AdelaideCrossingTests.swift -o "$RUNNER_TEMP/crossing-tests"
-          "$RUNNER_TEMP/crossing-tests"
-
       - name: Generate Xcode project
         run: |
           xcodebuild -version

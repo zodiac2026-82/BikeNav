@@ -13,7 +13,6 @@ targets:
     sources:
       - ContentView.swift
       - BikeNavApp.swift
-      - AdelaideCrossings.swift
       - AdelaideRouter.swift
       - BikeRoute.swift
       - path: VendorLicenses
