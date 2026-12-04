@@ -1,0 +1,66 @@
+name: Build Adelaide pilot data
+
+on:
+  push:
+    branches: [adelaide-routing-pilot]
+    paths:
+      - scripts/build_adelaide.sh
+      - scripts/build_crossings.py
+      - .github/workflows/adelaide-data.yml
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: adelaide-pilot-data
+  cancel-in-progress: false
+
+jobs:
+  package:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install OSM tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y osmium-tool python3-pyosmium
+          /usr/bin/python3 -c 'import osmium'
+          echo "PATH=/usr/bin:$PATH" >> "$GITHUB_ENV"
+
+      - name: Build and check the Adelaide extract
+        env:
+          ADELAIDE_BASE_RELEASE: https://github.com/zodiac2026-82/BikeNav/releases/download/adelaide-pilot-data-v1
+        run: bash scripts/build_adelaide.sh "$RUNNER_TEMP/adelaide"
+
+      - name: Upload data package
+        uses: actions/upload-artifact@v4
+        with:
+          name: Adelaide-routing-data
+          path: |
+            ${{ runner.temp }}/adelaide/adelaide-manifest.json
+            ${{ runner.temp }}/adelaide/adelaide-tiles.tar
+            ${{ runner.temp }}/adelaide/adelaide-crossings.json
+            ${{ runner.temp }}/adelaide/adelaide-source.osm.pbf
+          if-no-files-found: error
+
+      - name: Publish static download
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          tag=adelaide-pilot-data-v2
+          if gh release view "$tag" >/dev/null 2>&1; then
+            echo "The v2 pilot download is already published."
+            exit 0
+          fi
+          data="$RUNNER_TEMP/adelaide"
+          gh release create "$tag" \
+            "$data/adelaide-manifest.json" \
+            "$data/adelaide-tiles.tar" \
+            "$data/adelaide-crossings.json" \
+            "$data/adelaide-source.osm.pbf" \
+            --target "$GITHUB_SHA" --prerelease --latest=false \
+            --title "Adelaide routing pilot data v2" \
+            --notes "© OpenStreetMap contributors. Data and derived routing files are available under the [Open Database License](https://www.openstreetmap.org/copyright). The corresponding OSM extract is attached. Build scripts are in the tagged commit. This experimental package has limited geographic and crossing coverage."

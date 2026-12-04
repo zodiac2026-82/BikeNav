@@ -13,6 +13,7 @@ final class LocationManager: NSObject,
     private let manager = CLLocationManager()
 
     @Published var location: CLLocation?
+    @Published private(set) var heading: CLLocationDirection?
     @Published var status = "Waiting for GPS..."
 
     override init() {
@@ -69,15 +70,42 @@ final class LocationManager: NSObject,
         status = error.localizedDescription
     }
 
+    func setHeadingUpdates(_ enabled: Bool) {
+        if enabled && CLLocationManager.headingAvailable() {
+            manager.headingFilter = 3
+            updateHeadingOrientation()
+            manager.startUpdatingHeading()
+        } else {
+            manager.stopUpdatingHeading()
+            heading = nil
+        }
+    }
+
+    func updateHeadingOrientation() {
+        let scene = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
+            .first { $0.activationState == .foregroundActive }
+        switch scene?.interfaceOrientation {
+        case .landscapeLeft: manager.headingOrientation = .landscapeRight
+        case .landscapeRight: manager.headingOrientation = .landscapeLeft
+        case .portraitUpsideDown: manager.headingOrientation = .portraitUpsideDown
+        default: manager.headingOrientation = .portrait
+        }
+    }
+
+    func locationManager(_ manager: CLLocationManager, didUpdateHeading newHeading: CLHeading) {
+        guard newHeading.headingAccuracy >= 0 else { return }
+        heading = newHeading.trueHeading >= 0 ? newHeading.trueHeading : newHeading.magneticHeading
+    }
+
     var speed: Double {
         max(0, location?.speed ?? 0) * 3.6
     }
 }
 
 
-// MARK: - Destination Autocomplete
+// MARK: - Address Autocomplete
 
-final class DestinationAutocomplete: NSObject, ObservableObject,
+final class AddressAutocomplete: NSObject, ObservableObject,
                                      MKLocalSearchCompleterDelegate {
     @Published private(set) var results: [MKLocalSearchCompletion] = []
 
@@ -126,13 +154,85 @@ final class DestinationAutocomplete: NSObject, ObservableObject,
 }
 
 
+private struct FavouriteDestination: Codable, Identifiable {
+    let id: UUID
+    let name: String
+    let address: String
+    let latitude: Double
+    let longitude: Double
+
+    var mapItem: MKMapItem {
+        let coordinate = CLLocationCoordinate2D(latitude: latitude, longitude: longitude)
+        let item = MKMapItem(placemark: MKPlacemark(coordinate: coordinate))
+        item.name = name
+        return item
+    }
+
+    func matches(_ item: MKMapItem) -> Bool {
+        let coordinate = item.location.coordinate
+        let savedLocation = CLLocation(latitude: latitude, longitude: longitude)
+        let itemLocation = CLLocation(latitude: coordinate.latitude, longitude: coordinate.longitude)
+        return savedLocation.distance(from: itemLocation) < 8 && (item.name == nil || name == item.name)
+    }
+}
+
+
 // MARK: - Main Application View
 
 struct ContentView: View {
 
     @StateObject private var gps = LocationManager()
-    @StateObject private var autocomplete = DestinationAutocomplete()
-    @FocusState private var destinationFocused: Bool
+    @StateObject private var autocomplete = AddressAutocomplete()
+    private enum AddressField: Hashable {
+        case start, destination
+
+        var prompt: String {
+            switch self {
+            case .start: "Current location"
+            case .destination: "Enter destination"
+            }
+        }
+
+        var label: String {
+            switch self {
+            case .start: "Starting point"
+            case .destination: "Destination"
+            }
+        }
+
+        var icon: String {
+            switch self {
+            case .start: "location.circle"
+            case .destination: "mappin.circle"
+            }
+        }
+    }
+
+    @FocusState private var focusedAddress: AddressField?
+    @Environment(\.verticalSizeClass) private var verticalSizeClass
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var startText = ""
+    @State private var customStart: MKMapItem?
+    @State private var showingFavourites = false
+    @AppStorage("favouriteDestinations") private var favouritesData = Data()
+
+    private var favourites: [FavouriteDestination] {
+        (try? JSONDecoder().decode([FavouriteDestination].self, from: favouritesData)) ?? []
+    }
+
+    private var hasCustomStart: Bool {
+        !startText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
+    private var searchCentre: CLLocationCoordinate2D {
+        customStart?.location.coordinate ?? gps.location?.coordinate ?? demoStart
+    }
+
+    private var canStartRide: Bool {
+        guard let location = gps.location, !demoRoute else { return false }
+        guard let customStart else { return true }
+        return location.distance(from: customStart.location) <= 100
+    }
 
     // Default location for testing without GPS
     private let demoStart = CLLocationCoordinate2D(
@@ -141,20 +241,33 @@ struct ContentView: View {
     )
 
     @State private var camera: MapCameraPosition = .automatic
+    @State private var navigationHeading: CLLocationDirection?
+    @State private var presentedHeading: CLLocationDirection?
+    @State private var cameraLocation: CLLocation?
 
     @State private var destinationText = ""
     @State private var destination: MKMapItem?
 
-    @State private var route: MKRoute?
-    @State private var routeOptions: [MKRoute] = []
+    @State private var route: BikeRoute?
+    @State private var previewStartCoordinate: CLLocationCoordinate2D?
+    @State private var previewFitRequest = 0
+    @State private var routeOptions: [BikeRoute] = []
     @State private var selectedRouteIndex = 0
     @State private var showingRouteDetails = false
     @AppStorage("avoidHighways") private var avoidHighways = false
-    @State private var steps: [MKRoute.Step] = []
+    @State private var steps: [BikeRoute.Step] = []
+    @State private var adelaideRouter = AdelaideRouter()
+    @AppStorage("useAdelaidePilot") private var useOSMRouting = false
     @State private var currentStep = 0
 
     @State private var navigating = false
+    @AppStorage("rotateNavigationMap") private var rotateNavigationMap = true
+    @State private var rideProgress: RideProgress?
+    @State private var offRoute = OffRouteDetector()
+    @State private var rerouteTask: Task<Void, Never>?
+    @State private var rerouteMessage: String?
     @State private var calculating = false
+    @State private var routeProgress = "Calculating..."
     @State private var arrived = false
     @State private var demoRoute = false
     @State private var didCenter = false
@@ -177,52 +290,12 @@ struct ContentView: View {
                 searchPanel
             }
 
-            if destinationFocused && !navigating {
-                destinationSuggestions
+            if let focusedAddress, !navigating {
+                addressSuggestions(for: focusedAddress)
             } else {
-                // Interactive map
-
-                Map(position: $camera) {
-
-                    UserAnnotation()
-
-                    if demoRoute {
-                        Marker(
-                            "Demo start",
-                            coordinate: demoStart
-                        )
-                        .tint(.green)
-                    }
-
-                    if let destination = destination {
-                        Marker(item: destination)
-                            .tint(.red)
-                    }
-
-                    if let route = route {
-                        MapPolyline(route.polyline)
-                            .stroke(.blue, lineWidth: 6)
-                    }
-                }
-                .mapStyle(.standard(elevation: .flat))
-                .mapControls {
-                    MapCompass()
-                    MapScaleView()
-                }
-                .overlay(alignment: .bottomTrailing) {
-
-                    Button {
-                        centerOnUser()
-                    } label: {
-                        Image(systemName: "location.fill")
-                            .font(.title2)
-                            .padding(14)
-                            .background(.regularMaterial)
-                            .clipShape(Circle())
-                            .shadow(radius: 3)
-                    }
-                    .padding()
-                }
+                mapPanel
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .clipped()
 
                 // Bottom panel
 
@@ -283,198 +356,329 @@ struct ContentView: View {
             routeDetails
         }
         .onChange(of: avoidHighways) {
-            guard !calculating, route != nil, let destination else { return }
-            Task {
-                await calculateRoute(resolvedDestination: destination)
+            refreshPreview()
+        }
+        .onChange(of: useOSMRouting) {
+            refreshPreview()
+        }
+        .sheet(isPresented: $showingFavourites) {
+            favouritesSheet
+        }
+        .onChange(of: focusedAddress) { _, field in
+            autocomplete.clear()
+            guard let field else { return }
+            updateSuggestions(for: field)
+        }
+        .task(id: navigating && rotateNavigationMap) {
+            guard navigating, rotateNavigationMap else { return }
+            while !Task.isCancelled {
+                do {
+                    try await Task.sleep(for: .milliseconds(280))
+                } catch {
+                    return
+                }
+                if let location = gps.location {
+                    updateNavigationCamera(location)
+                }
             }
         }
+        .onReceive(NotificationCenter.default.publisher(for: UIDevice.orientationDidChangeNotification)) { _ in
+            if navigating { gps.updateHeadingOrientation() }
+        }
         .onChange(of: navigating) { _, active in
-
-            // Keep screen awake during navigation
+            gps.setHeadingUpdates(active && rotateNavigationMap)
             UIApplication.shared.isIdleTimerDisabled = active
         }
         .onDisappear {
+            cancelReroute()
+            gps.setHeadingUpdates(false)
             UIApplication.shared.isIdleTimerDisabled = false
         }
     }
 
 
-    // MARK: - Destination Search
-
-    private var searchPanel: some View {
-
-        VStack(alignment: .leading, spacing: 12) {
-
-            HStack {
-
-                Image(systemName: "bicycle")
-                    .font(.title)
-
-                Text("BikeNav")
-                    .font(.title2.bold())
-
-                Spacer()
-
-                Text("v0.1")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-            }
-
-            HStack {
-
-                Image(systemName: "magnifyingglass")
-                    .foregroundStyle(.secondary)
-
-                TextField(
-                    "Enter destination",
-                    text: $destinationText
-                )
-                .focused($destinationFocused)
-                .disabled(calculating)
-                .onChange(of: destinationText) { _, text in
-                    guard destinationFocused, !calculating else { return }
-                    autocomplete.update(text, near: gps.location?.coordinate ?? demoStart)
-                }
-                .onChange(of: destinationFocused) { _, focused in
-                    if focused && !calculating {
-                        autocomplete.update(destinationText, near: gps.location?.coordinate ?? demoStart)
-                    } else {
-                        autocomplete.clear()
-                    }
-                }
-                .autocorrectionDisabled()
-                .submitLabel(.search)
-                .onSubmit {
-                    if !calculating &&
-                        !destinationText.isEmpty {
-                        Task {
-                            await calculateRoute()
-                        }
-                    }
-                }
-
-                if !destinationText.isEmpty {
-
+    @ViewBuilder
+    private var mapPanel: some View {
+        if !navigating, let route, let start = previewStartCoordinate, let destination {
+            RouteOverviewMap(polyline: route.polyline, start: start,
+                             destination: destination.location.coordinate,
+                             destinationName: destination.name ?? "Destination",
+                             fitRequest: previewFitRequest)
+                .overlay(alignment: .topTrailing) {
                     Button {
-                        clearRoute()
-                        destinationText = ""
+                        previewFitRequest += 1
                     } label: {
-                        Image(systemName: "xmark.circle.fill")
-                            .foregroundStyle(.secondary)
+                        Image(systemName: "arrow.up.left.and.arrow.down.right")
+                            .font(.body.weight(.semibold))
+                            .frame(width: 44, height: 44)
+                            .background(.regularMaterial, in: Circle())
                     }
-                    .disabled(calculating)
+                    .accessibilityLabel("Fit full route")
+                    .padding(8)
+                }
+        } else {
+            Map(position: $camera) {
+                UserAnnotation()
+
+                if let destination {
+                    Marker(item: destination).tint(.red)
                 }
 
-                if destinationFocused {
-                    Button("Done") {
-                        destinationFocused = false
-                    }
-                    .font(.subheadline)
+                if let route {
+                    MapPolyline(route.polyline)
+                        .stroke(.blue, lineWidth: 6)
                 }
             }
-            .padding(12)
-            .background(Color.gray.opacity(0.12))
-            .clipShape(RoundedRectangle(cornerRadius: 10))
-
-            if !destinationFocused {
-                Toggle("Avoid highways", isOn: $avoidHighways)
-                    .font(.subheadline)
-                    .disabled(calculating)
+            .mapStyle(.standard(elevation: navigating ? .realistic : .flat))
+            .mapControls {
+                MapCompass()
+                MapScaleView()
             }
-
-            Button {
-
-                Task {
-                    await calculateRoute()
-                }
-
-            } label: {
-
-                HStack {
-
-                    if calculating {
-                        ProgressView()
-                            .tint(.white)
+            .overlay(alignment: .bottomTrailing) {
+                Button {
+                    if navigating {
+                        rotateNavigationMap.toggle()
+                        gps.setHeadingUpdates(rotateNavigationMap)
+                        navigationHeading = nil
+                        if let location = gps.location {
+                            updateNavigationCamera(location, force: true)
+                        }
                     } else {
-                        Image(systemName: "bicycle")
+                        centerOnUser()
                     }
-
-                    Text(
-                        calculating
-                        ? "Calculating..."
-                        : "Preview route"
-                    )
+                } label: {
+                    Image(systemName: navigating && !rotateNavigationMap ? "location.north" : "location.fill")
+                        .font(.title2)
+                        .padding(14)
+                        .background(.regularMaterial, in: Circle())
+                        .shadow(radius: 3)
                 }
-                .fontWeight(.semibold)
-                .frame(maxWidth: .infinity)
-                .padding(6)
-            }
-            .buttonStyle(.borderedProminent)
-            .disabled(
-                calculating ||
-                destinationText.trimmingCharacters(
-                    in: .whitespacesAndNewlines
-                ).isEmpty
-            )
-
-            if gps.location == nil && !destinationFocused {
-
-                Label(
-                    "No GPS yet. Preview uses central Adelaide.",
-                    systemImage: "location.slash"
-                )
-                .font(.caption)
-                .foregroundStyle(.orange)
+                .accessibilityLabel(navigating
+                    ? (rotateNavigationMap ? "Switch to north up" : "Follow phone heading")
+                    : "Centre on my location")
+                .padding()
             }
         }
-        .padding()
-        .background(.regularMaterial)
     }
 
 
-    private var destinationSuggestions: some View {
+    // MARK: - Route Planning
+
+    private var searchPanel: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack {
+                Label("BikeNav", systemImage: "bicycle")
+                    .font(.title3.bold())
+
+                Spacer()
+
+                Button {
+                    focusedAddress = nil
+                    showingFavourites = true
+                } label: {
+                    Label("Favourites", systemImage: "star")
+                        .font(.subheadline.weight(.semibold))
+                }
+                .disabled(calculating)
+            }
+
+            addressInput(.start, text: $startText)
+            addressInput(.destination, text: $destinationText)
+
+            if focusedAddress == nil {
+                ViewThatFits(in: .horizontal) {
+                    HStack(spacing: 16) {
+                        routingPreferences
+                    }
+                    VStack(alignment: .leading, spacing: 2) {
+                        routingPreferences
+                    }
+                }
+                .disabled(calculating)
+            }
+
+            ViewThatFits(in: .horizontal) {
+                HStack(spacing: 10) {
+                    routePlanningActions
+                }
+                VStack(alignment: .leading, spacing: 6) {
+                    routePlanningActions
+                }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+
+            if gps.location == nil && !hasCustomStart && focusedAddress == nil {
+                Label("No GPS yet. Preview uses central Adelaide.", systemImage: "location.slash")
+                    .font(.caption)
+                    .foregroundStyle(.orange)
+            }
+        }
+        .padding(.horizontal, 16)
+        .padding(.vertical, 6)
+        .background(.regularMaterial)
+    }
+
+    @ViewBuilder
+    private var routePlanningActions: some View {
+        previewRouteButton
+        if focusedAddress == nil && !routeOptions.isEmpty {
+            routeDetailsButton
+        }
+    }
+
+    private var previewRouteButton: some View {
+        Button {
+            Task { await calculateRoute() }
+        } label: {
+            HStack(spacing: 6) {
+                if calculating {
+                    ProgressView().tint(.white)
+                } else {
+                    Image(systemName: "bicycle")
+                }
+                Text(calculating ? routeProgress : "Preview route")
+            }
+            .font(.subheadline.weight(.semibold))
+            .padding(.horizontal, 8)
+        }
+        .buttonStyle(.borderedProminent)
+        .controlSize(.small)
+        .disabled(calculating || destinationText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+    }
+
+    @ViewBuilder
+    private var routingPreferences: some View {
+        compactToggle("OSM routing", isOn: $useOSMRouting)
+            .accessibilityHint("OpenStreetMap routing is available in Adelaide")
+        compactToggle(useOSMRouting ? "Prefer quieter roads" : "Avoid highways", isOn: $avoidHighways)
+    }
+
+    private func compactToggle(_ title: String, isOn: Binding<Bool>) -> some View {
+        HStack(spacing: 10) {
+            Button {
+                isOn.wrappedValue.toggle()
+            } label: {
+                Text(title)
+                    .font(.subheadline)
+                    .fixedSize(horizontal: true, vertical: false)
+            }
+            .buttonStyle(.plain)
+            .accessibilityHidden(true)
+            Toggle(title, isOn: isOn)
+                .labelsHidden()
+                .toggleStyle(.switch)
+                .scaleEffect(0.76, anchor: .trailing)
+                .frame(width: 52, height: 33, alignment: .trailing)
+        }
+    }
+
+    private func addressInput(_ field: AddressField, text: Binding<String>) -> some View {
+        HStack(spacing: 10) {
+            Image(systemName: field.icon)
+                .foregroundStyle(.secondary)
+                .accessibilityHidden(true)
+
+            VStack(alignment: .leading, spacing: 2) {
+                Text(field.label)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .accessibilityHidden(true)
+                TextField(field.prompt, text: text, prompt: Text(field.prompt).foregroundStyle(.secondary))
+                    .accessibilityLabel(field.label)
+                    .focused($focusedAddress, equals: field)
+                    .autocorrectionDisabled()
+                    .submitLabel(field == .start ? .next : .search)
+                    .onChange(of: text.wrappedValue) { _, _ in
+                        if focusedAddress == field {
+                            if field == .start { customStart = nil }
+                            clearRoute()
+                            updateSuggestions(for: field)
+                        }
+                    }
+                    .onSubmit {
+                        if field == .start {
+                            focusedAddress = .destination
+                        } else {
+                            Task { await calculateRoute() }
+                        }
+                    }
+            }
+
+            if !text.wrappedValue.isEmpty {
+                Button {
+                    text.wrappedValue = ""
+                    if field == .start { customStart = nil }
+                    clearRoute()
+                } label: {
+                    Image(systemName: "xmark.circle.fill").foregroundStyle(.secondary)
+                }
+                .accessibilityLabel(field == .start ? "Use current location" : "Clear destination")
+            }
+
+            if focusedAddress == field {
+                Button("Done") { focusedAddress = nil }
+                    .font(.subheadline)
+            }
+        }
+        .disabled(calculating)
+        .padding(.horizontal, 12)
+        .padding(.vertical, 6)
+        .background(Color.gray.opacity(0.12), in: RoundedRectangle(cornerRadius: 10))
+    }
+
+    private func updateSuggestions(for field: AddressField) {
+        let coordinate = field == .start ? gps.location?.coordinate ?? demoStart : searchCentre
+        autocomplete.update(field == .start ? startText : destinationText, near: coordinate)
+    }
+
+    private func addressSuggestions(for field: AddressField) -> some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 0) {
+                if field == .start {
+                    Button {
+                        focusedAddress = nil
+                        if hasCustomStart {
+                            startText = ""
+                            customStart = nil
+                            clearRoute()
+                        }
+                    } label: {
+                        Label("Use current location", systemImage: "location.fill")
+                            .padding(.vertical, 12)
+                    }
+                    Divider()
+                }
+
                 if autocomplete.results.isEmpty {
-                    Text(
-                        destinationText.trimmingCharacters(in: .whitespacesAndNewlines).count < 2
-                        ? "Enter a street address, suburb or town."
-                        : "Keep typing for suggestions, or tap Preview route to search."
-                    )
-                    .font(.subheadline)
-                    .foregroundStyle(.secondary)
-                    .padding(.vertical, 12)
+                    Text("Enter a street address, suburb or town.")
+                        .font(.subheadline)
+                        .foregroundStyle(.secondary)
+                        .padding(.vertical, 12)
                 }
 
                 ForEach(autocomplete.results, id: \.self) { suggestion in
                     Button {
-                        Task {
-                            await calculateRoute(completion: suggestion)
+                        if field == .start {
+                            Task { await selectStart(suggestion) }
+                        } else {
+                            Task { await calculateRoute(completion: suggestion) }
                         }
                     } label: {
-                        HStack(alignment: .top, spacing: 12) {
-                            Image(systemName: "mappin")
-                                .foregroundStyle(.secondary)
-
-                            VStack(alignment: .leading, spacing: 4) {
-                                Text(suggestion.title)
-                                    .foregroundStyle(.primary)
-
-                                if !suggestion.subtitle.isEmpty {
-                                    Text(suggestion.subtitle)
-                                        .font(.subheadline)
-                                        .foregroundStyle(.secondary)
-                                }
+                        VStack(alignment: .leading, spacing: 4) {
+                            Text(suggestion.title)
+                                .foregroundStyle(.primary)
+                            if !suggestion.subtitle.isEmpty {
+                                Text(suggestion.subtitle)
+                                    .font(.subheadline)
+                                    .foregroundStyle(.secondary)
                             }
-                            .fixedSize(horizontal: false, vertical: true)
-
-                            Spacer()
                         }
+                        .frame(maxWidth: .infinity, alignment: .leading)
                         .padding(.vertical, 11)
                         .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
-
+                    .disabled(calculating)
                     Divider()
                 }
             }
@@ -484,93 +688,191 @@ struct ContentView: View {
         .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 
+    private func selectStart(_ completion: MKLocalSearchCompletion) async {
+        guard !calculating else { return }
+        calculating = true
+        clearRoute()
+        focusedAddress = nil
+        customStart = nil
+        startText = addressText(for: completion)
+        defer { calculating = false }
+
+        do {
+            customStart = try await searchAddress(
+                startText, completion: completion, near: gps.location?.coordinate ?? demoStart
+            )
+        } catch {
+            errorMessage = "Starting point search failed: \(error.localizedDescription)"
+        }
+    }
+
+    private func addressText(for completion: MKLocalSearchCompletion) -> String {
+        [completion.title, completion.subtitle].filter { !$0.isEmpty }.joined(separator: ", ")
+    }
+
+    private func searchAddress(
+        _ query: String, completion: MKLocalSearchCompletion? = nil, near coordinate: CLLocationCoordinate2D
+    ) async throws -> MKMapItem {
+        let request: MKLocalSearch.Request
+        if let completion {
+            request = MKLocalSearch.Request(completion: completion)
+        } else {
+            request = MKLocalSearch.Request()
+            request.naturalLanguageQuery = query
+        }
+        request.region = MKCoordinateRegion(center: coordinate, latitudinalMeters: 30000, longitudinalMeters: 30000)
+        let response = try await MKLocalSearch(request: request).start()
+        guard let item = response.mapItems.first else { throw MKError(.placemarkNotFound) }
+        return item
+    }
+
+    // MARK: - Favourites
+
+    private var favouritesSheet: some View {
+        NavigationStack {
+            List {
+                if favourites.isEmpty {
+                    ContentUnavailableView("No favourites", systemImage: "star",
+                                           description: Text("Tap the star in a route preview to save its destination."))
+                }
+                ForEach(favourites) { favourite in
+                    Button {
+                        showingFavourites = false
+                        destinationText = favourite.address
+                        Task { await calculateRoute(resolvedDestination: favourite.mapItem) }
+                    } label: {
+                        VStack(alignment: .leading, spacing: 3) {
+                            Text(favourite.name).foregroundStyle(.primary)
+                            if favourite.address != favourite.name {
+                                Text(favourite.address)
+                                    .font(.subheadline)
+                                    .foregroundStyle(.secondary)
+                            }
+                        }
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                    }
+                }
+                .onDelete { offsets in
+                    var remaining = favourites
+                    remaining.remove(atOffsets: offsets)
+                    saveFavourites(remaining)
+                }
+            }
+            .navigationTitle("Favourites")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("Done") { showingFavourites = false }
+                }
+            }
+        }
+    }
+
+    private func toggleFavourite(_ item: MKMapItem) {
+        var updated = favourites
+        if let index = updated.firstIndex(where: { $0.matches(item) }) {
+            updated.remove(at: index)
+        } else {
+            let coordinate = item.location.coordinate
+            let address = item.address?.fullAddress ?? destinationText
+            updated.append(FavouriteDestination(id: UUID(), name: item.name ?? address, address: address,
+                                                latitude: coordinate.latitude, longitude: coordinate.longitude))
+        }
+        saveFavourites(updated)
+    }
+
+    private func saveFavourites(_ updated: [FavouriteDestination]) {
+        if let data = try? JSONEncoder().encode(updated) {
+            favouritesData = data
+        }
+    }
+
 
     // MARK: - Route Preview
 
-    private func routePreview(_ route: MKRoute) -> some View {
-
-        VStack(alignment: .leading, spacing: 12) {
-
-            Text(destination?.name ?? "Destination")
-                .font(.headline)
+    private func routePreview(_ route: BikeRoute) -> some View {
+        VStack(alignment: .leading, spacing: 5) {
+            HStack {
+                Text(destination?.name ?? "Destination")
+                    .font(.subheadline.weight(.semibold))
+                    .lineLimit(2)
+                Spacer()
+                if let destination {
+                    let saved = favourites.contains { $0.matches(destination) }
+                    Button {
+                        toggleFavourite(destination)
+                    } label: {
+                        Image(systemName: saved ? "star.fill" : "star")
+                            .font(.title3)
+                            .foregroundStyle(saved ? Color.orange : Color.accentColor)
+                            .frame(width: 44, height: 38)
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel(saved ? "Remove from favourites" : "Save destination to favourites")
+                }
+            }
 
             if arrived {
-
-                Label(
-                    "Destination reached",
-                    systemImage: "checkmark.circle.fill"
-                )
-                .foregroundStyle(.green)
+                Label("Destination reached", systemImage: "checkmark.circle.fill")
+                    .foregroundStyle(.green)
+                    .font(.caption)
             }
 
             if demoRoute {
-
                 Text("Demo route — GPS required to navigate")
+                    .font(.caption)
+                    .foregroundStyle(.orange)
+            } else if customStart != nil && !canStartRide && !arrived {
+                Text(gps.location == nil
+                     ? "GPS is required to start navigation."
+                     : "Go to the selected starting point to begin navigation.")
                     .font(.caption)
                     .foregroundStyle(.orange)
             }
 
-            HStack {
+            routeEstimate(route)
 
-                VStack(alignment: .leading) {
-
-                    Text(formatDistance(route.distance))
-                        .font(.title.bold())
-
-                    Text("Distance")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                }
-
-                Spacer()
-
-                VStack(alignment: .trailing) {
-
-                    Text(
-                        "\(max(1, Int(route.expectedTravelTime / 60))) min"
-                    )
-                    .font(.title.bold())
-
-                    Text("Estimated time")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                }
-            }
-
-            if route.hasHighways {
+            if route.hasHighways == true {
                 Label("Includes highways", systemImage: "exclamationmark.triangle")
-                    .font(.subheadline)
+                    .font(.caption)
             }
 
-            Button(routeOptions.count > 1 ? "Compare \(routeOptions.count) routes" : "Route details") {
-                showingRouteDetails = true
+            if route.usesOpenStreetMap {
+                Link("Routing data © OpenStreetMap contributors",
+                     destination: URL(string: "https://www.openstreetmap.org/copyright")!)
+                    .font(.caption)
             }
 
             Button {
-
                 startNavigation()
-
             } label: {
-
-                Label(
-                    "Start navigation",
-                    systemImage: "location.fill"
-                )
-                .fontWeight(.semibold)
-                .frame(maxWidth: .infinity)
-                .padding(8)
+                Label("Start navigation", systemImage: "location.fill")
+                    .fontWeight(.semibold)
+                    .frame(maxWidth: .infinity, minHeight: 32)
             }
             .buttonStyle(.borderedProminent)
             .tint(.green)
-            .disabled(
-                demoRoute ||
-                gps.location == nil ||
-                calculating ||
-                arrived
-            )
+            .disabled(!canStartRide || calculating || arrived)
         }
-        .padding()
+        .padding(.horizontal, 16)
+        .padding(.bottom, 3)
         .background(.regularMaterial)
+    }
+
+    private func routeEstimate(_ route: BikeRoute) -> some View {
+        Text("\(formatDistance(route.distance)) · \(max(1, Int(route.expectedTravelTime / 60))) min")
+            .font(.headline.monospacedDigit())
+            .fixedSize(horizontal: true, vertical: false)
+    }
+
+    private var routeDetailsButton: some View {
+        Button(routeOptions.count > 1 ? "Alternative routes" : "Route details") {
+            showingRouteDetails = true
+        }
+        .font(.subheadline.weight(.semibold))
+        .buttonStyle(.bordered)
+        .controlSize(.small)
+        .fixedSize(horizontal: true, vertical: false)
     }
 
 
@@ -614,7 +916,9 @@ struct ContentView: View {
                                 }
                             }
 
-                            Text(option.hasHighways ? "Includes highways" : "No highways reported")
+                            if let hasHighways = option.hasHighways {
+                                Text(hasHighways ? "Includes highways" : "No highways reported")
+                            }
 
                             ForEach(Array(option.advisoryNotices.enumerated()), id: \.offset) { _, notice in
                                 Label(notice, systemImage: "exclamationmark.triangle")
@@ -628,7 +932,7 @@ struct ContentView: View {
                     .buttonStyle(.plain)
                 }
             }
-            .navigationTitle(routeOptions.count > 1 ? "Compare routes" : "Route details")
+            .navigationTitle(routeOptions.count > 1 ? "Alternative routes" : "Route details")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .confirmationAction) {
@@ -647,26 +951,34 @@ struct ContentView: View {
 
         VStack(alignment: .leading, spacing: 8) {
 
-            HStack {
-
+            HStack(alignment: .top, spacing: 10) {
                 Image(systemName: "location.north.line")
-                    .font(.system(size: 36))
+                    .font(.system(size: 32))
+                    .accessibilityHidden(true)
 
                 VStack(alignment: .leading, spacing: 5) {
-
                     Text(currentInstruction)
                         .font(.title2.bold())
-
                     if !steps.isEmpty {
-
-                        Text(
-                            "\(formatDistance(distanceToStep)) to step end"
-                        )
-                        .font(.headline)
+                        Text("\(formatDistance(distanceToStep)) to step end")
+                            .font(.headline)
                     }
                 }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .layoutPriority(1)
 
-                Spacer()
+                Button(role: .destructive) {
+                    stopNavigation()
+                } label: {
+                    Label("End ride", systemImage: "stop.fill")
+                        .font(.subheadline.weight(.semibold))
+                        .fixedSize()
+                        .padding(.horizontal, 10)
+                        .frame(minHeight: 44)
+                        .foregroundStyle(.white)
+                        .background(.black.opacity(0.24), in: Capsule())
+                }
+                .buttonStyle(.plain)
             }
 
             if currentStep + 1 < steps.count {
@@ -690,56 +1002,84 @@ struct ContentView: View {
     // MARK: - Navigation Footer
 
     private var navigationFooter: some View {
+        let fraction = 1 - (rideProgress?.fractionComplete ?? 0)
+        let distance = (route?.distance ?? 0) * fraction
+        let seconds = (route?.expectedTravelTime ?? 0) * fraction
 
-        HStack {
-
-            VStack(alignment: .leading) {
-
-                Text(String(format: "%.1f", gps.speed))
-                    .font(.system(size: 38, weight: .bold))
-                    .monospacedDigit()
-
-                Text("km/h")
-                    .font(.caption)
+        return VStack(alignment: .leading, spacing: 8) {
+            if rerouteTask != nil {
+                HStack(spacing: 8) {
+                    ProgressView()
+                    Text("Recalculating route…")
+                }
+                .font(.subheadline)
+                .accessibilityElement(children: .combine)
+            } else if let rerouteMessage {
+                Text(rerouteMessage)
+                    .font(.subheadline)
                     .foregroundStyle(.secondary)
             }
 
-            Spacer()
-
-            VStack {
-
-                Text("Step")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-
-                Text(
-                    "\(steps.isEmpty ? 0 : currentStep + 1) / \(steps.count)"
-                )
-                .font(.headline)
+            TimelineView(.periodic(from: .now, by: 30)) { context in
+                let arrival = context.date.addingTimeInterval(seconds).formatted(date: .omitted, time: .shortened)
+                Grid(alignment: .leading, horizontalSpacing: 14, verticalSpacing: 7) {
+                    if verticalSizeClass == .compact {
+                        GridRow {
+                            rideMetric(String(format: "%.1f", gps.speed), label: "Speed · km/h")
+                            rideMetric(formatDistance(distance), label: "Distance left")
+                            rideMetric(formatRideTime(seconds), label: "Time left")
+                            rideMetric(arrival, label: "Arrival")
+                        }
+                    } else {
+                        GridRow {
+                            rideMetric(String(format: "%.1f", gps.speed), label: "Speed · km/h")
+                            rideMetric(formatDistance(distance), label: "Distance left")
+                        }
+                        GridRow {
+                            rideMetric(formatRideTime(seconds), label: "Time left")
+                            rideMetric(arrival, label: "Arrival")
+                        }
+                    }
+                }
             }
-
-            Spacer()
-
-            Button(role: .destructive) {
-
-                stopNavigation()
-
-            } label: {
-
-                Label(
-                    "End ride",
-                    systemImage: "stop.fill"
-                )
-                .padding(8)
-            }
-            .buttonStyle(.bordered)
         }
         .padding()
         .background(.regularMaterial)
     }
 
+    private func rideMetric(_ value: String, label: String) -> some View {
+        VStack(alignment: .leading, spacing: 3) {
+            Text(value)
+                .font(.title.bold())
+                .monospacedDigit()
+                .lineLimit(1)
+                .minimumScaleFactor(0.6)
+            Text(label)
+                .font(.subheadline)
+                .lineLimit(1)
+                .minimumScaleFactor(0.75)
+                .foregroundStyle(.secondary)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    private func formatRideTime(_ seconds: TimeInterval) -> String {
+        let minutes = max(0, Int(ceil(seconds / 60)))
+        if minutes >= 60 {
+            return "\(minutes / 60) h \(minutes % 60) m"
+        }
+        return "\(minutes) min"
+    }
+
 
     // MARK: - Calculate Bicycle Route
+
+    private func refreshPreview() {
+        guard !calculating, route != nil, let destination else { return }
+        Task {
+            await calculateRoute(resolvedDestination: destination)
+        }
+    }
 
     private func calculateRoute(
         completion: MKLocalSearchCompletion? = nil,
@@ -750,98 +1090,51 @@ struct ContentView: View {
         guard !calculating, resolvedDestination != nil || completion != nil || !query.isEmpty else { return }
 
         calculating = true
-        destinationFocused = false
+        routeProgress = "Calculating..."
+        focusedAddress = nil
         autocomplete.clear()
-        if let completion {
-            destinationText = [completion.title, completion.subtitle]
-                .filter { !$0.isEmpty }
-                .joined(separator: ", ")
+        if let completion { destinationText = addressText(for: completion) }
+        clearRoute()
+        defer { calculating = false }
+
+        var startCoordinate = gps.location?.coordinate ?? demoStart
+        demoRoute = !hasCustomStart && gps.location == nil
+        if hasCustomStart {
+            do {
+                if customStart == nil {
+                    customStart = try await searchAddress(startText, near: startCoordinate)
+                }
+                if let customStart { startCoordinate = customStart.location.coordinate }
+            } catch {
+                errorMessage = "Starting point search failed: \(error.localizedDescription)"
+                return
+            }
         }
-        errorMessage = ""
-        arrived = false
-        route = nil
-        routeOptions = []
-        selectedRouteIndex = 0
-        destination = nil
-        steps = []
-        currentStep = 0
 
-        defer {
-            calculating = false
-        }
-
-        // Use current GPS position, or a demo location
-
-        let startCoordinate = gps.location?.coordinate
-            ?? demoStart
-
-        demoRoute = gps.location == nil
-
+        let target: MKMapItem
         do {
-
-            let target: MKMapItem
             if let resolvedDestination {
                 target = resolvedDestination
             } else {
-                let searchRequest: MKLocalSearch.Request
-                if let completion {
-                    searchRequest = MKLocalSearch.Request(completion: completion)
-                } else {
-                    searchRequest = MKLocalSearch.Request()
-                    searchRequest.naturalLanguageQuery = query
-                }
-
-                searchRequest.region = MKCoordinateRegion(
-                    center: startCoordinate,
-                    latitudinalMeters: 30000,
-                    longitudinalMeters: 30000
-                )
-
-                let searchResponse = try await MKLocalSearch(request: searchRequest).start()
-                guard let match = searchResponse.mapItems.first else {
-                    errorMessage = "Destination not found."
-                    return
-                }
-                target = match
+                target = try await searchAddress(query, completion: completion, near: startCoordinate)
             }
+        } catch {
+            errorMessage = "Destination search failed: \(error.localizedDescription)"
+            return
+        }
 
+        do {
             destination = target
 
-            // Create directions request
-
-            let source = MKMapItem(
-                placemark: MKPlacemark(
-                    coordinate: startCoordinate
-                )
+            routeOptions = try await cyclingRoutes(
+                from: startCoordinate, to: target, usingOSM: useOSMRouting, showingProgress: true
             )
-
-            let request = MKDirections.Request()
-
-            request.source = source
-            request.destination = target
-
-            // Actual bicycle routing
-            // Requires iPadOS / iOS 26 or newer
-
-            request.transportType = .cycling
-            request.requestsAlternateRoutes = true
-            if avoidHighways {
-                request.highwayPreference = .avoid
-            }
-
-            let response = try await MKDirections(
-                request: request
-            ).calculate()
-
-            guard !response.routes.isEmpty else {
+            guard !routeOptions.isEmpty else {
                 errorMessage = "No cycling route available."
                 return
             }
-
-            routeOptions = response.routes
-            selectedRouteIndex = avoidHighways
-                ? routeOptions.firstIndex { !$0.hasHighways } ?? 0
-                : 0
+            previewStartCoordinate = startCoordinate
+            selectedRouteIndex = preferredRouteIndex(in: routeOptions)
             selectRoute(routeOptions[selectedRouteIndex])
 
         } catch {
@@ -852,15 +1145,53 @@ struct ContentView: View {
     }
 
 
-    private func selectRoute(_ selected: MKRoute) {
-        route = selected
-        steps = selected.steps.filter {
-            !$0.instructions.isEmpty && $0.polyline.pointCount > 0
+    private func cyclingRoutes(
+        from coordinate: CLLocationCoordinate2D, to target: MKMapItem,
+        usingOSM: Bool, showingProgress: Bool = false
+    ) async throws -> [BikeRoute] {
+        let request = MKDirections.Request()
+        request.source = MKMapItem(placemark: MKPlacemark(coordinate: coordinate))
+        request.destination = target
+        request.transportType = .cycling
+        request.requestsAlternateRoutes = !usingOSM
+        if avoidHighways && !usingOSM {
+            request.highwayPreference = .avoid
         }
+
+        if usingOSM {
+            if showingProgress { routeProgress = "Finding the download area..." }
+            let preview = try? await MKDirections(request: request).calculate()
+            try Task.checkCancellation()
+            let targetCoordinate = target.location.coordinate
+            let start = MKMapPoint(coordinate)
+            let end = MKMapPoint(targetCoordinate)
+            let endpoints = MKMapRect(x: min(start.x, end.x), y: min(start.y, end.y),
+                                      width: abs(start.x - end.x), height: abs(start.y - end.y))
+            let rectangle = preview?.routes.first?.polyline.boundingMapRect.union(endpoints) ?? endpoints
+            if showingProgress { routeProgress = "Preparing OSM route..." }
+            return try await adelaideRouter.routes(
+                from: RoutePoint(lat: coordinate.latitude, lon: coordinate.longitude),
+                to: RoutePoint(lat: targetCoordinate.latitude, lon: targetCoordinate.longitude),
+                window: AdelaideRouter.Window(rectangle),
+                preferQuieterRoads: avoidHighways
+            )
+        }
+
+        let response = try await MKDirections(request: request).calculate()
+        return response.routes.map(BikeRoute.init(apple:))
+    }
+
+    private func preferredRouteIndex(in options: [BikeRoute]) -> Int {
+        avoidHighways ? options.firstIndex { $0.hasHighways == false } ?? 0 : 0
+    }
+
+    private func selectRoute(_ selected: BikeRoute) {
+        route = selected
+        steps = selected.steps
         currentStep = 0
         distanceToStep = 0
         arrived = false
-        showRouteOverview()
+        previewFitRequest += 1
     }
 
 
@@ -868,14 +1199,20 @@ struct ContentView: View {
 
     private func startNavigation() {
 
-        guard route != nil,
+        guard let route,
               let location = gps.location,
-              !demoRoute else {
+              canStartRide else {
             return
         }
 
         currentStep = 0
         arrived = false
+        rideProgress = RideProgress(polyline: route.polyline)
+        offRoute = OffRouteDetector()
+        rerouteMessage = nil
+        navigationHeading = nil
+        presentedHeading = nil
+        cameraLocation = nil
         navigating = true
 
         updateNavigation(location)
@@ -890,21 +1227,8 @@ struct ContentView: View {
 
         guard navigating else { return }
 
-        // Follow GPS position and direction of travel
-
-        let heading = location.course >= 0 &&
-                      location.speed > 1
-                      ? location.course
-                      : 0
-
-        camera = .camera(
-            MapCamera(
-                centerCoordinate: location.coordinate,
-                distance: 650,
-                heading: heading,
-                pitch: 0
-            )
-        )
+        updateNavigationCamera(location)
+        let distanceFromRoute = rideProgress?.update(with: MKMapPoint(location.coordinate))
 
         // Advance through the route instructions
         // when approaching the end of each step
@@ -953,36 +1277,108 @@ struct ContentView: View {
 
                 arrived = true
                 stopNavigation()
+                return
             }
         }
 
-        // No automatic rerouting
-        // Original route remains unchanged
+        if let distanceFromRoute {
+            checkForReroute(from: location, distance: distanceFromRoute)
+        }
+    }
+
+    private func checkForReroute(from location: CLLocation, distance: Double) {
+        guard rerouteTask == nil, let destination, let route else { return }
+        let now = Date()
+        guard abs(now.timeIntervalSince(location.timestamp)) <= 15 else { return }
+        let needsReroute = offRoute.observe(distance: distance, accuracy: location.horizontalAccuracy, at: location.timestamp)
+        if (0...35).contains(location.horizontalAccuracy), distance <= 50 {
+            rerouteMessage = nil
+        }
+        guard needsReroute else { return }
+
+        rerouteMessage = nil
+        rerouteTask = Task {
+            defer {
+                if !Task.isCancelled { rerouteTask = nil }
+            }
+            do {
+                let options = try await cyclingRoutes(from: location.coordinate, to: destination,
+                                                      usingOSM: route.usesOpenStreetMap)
+                guard !Task.isCancelled, navigating else { return }
+                let index = preferredRouteIndex(in: options)
+                guard options.indices.contains(index) else {
+                    rerouteMessage = "Couldn’t find a new route. Retrying if you remain off route."
+                    return
+                }
+
+                let replacement = options[index]
+                self.route = replacement
+                previewStartCoordinate = location.coordinate
+                routeOptions = options
+                selectedRouteIndex = index
+                steps = replacement.steps
+                currentStep = 0
+                distanceToStep = 0
+                rideProgress = RideProgress(polyline: replacement.polyline)
+                if let latest = gps.location {
+                    updateNavigation(latest)
+                }
+            } catch {
+                guard !Task.isCancelled, navigating else { return }
+                rerouteMessage = "Couldn’t update the route. Retrying if you remain off route."
+            }
+        }
+    }
+
+    private func cancelReroute() {
+        rerouteTask?.cancel()
+        rerouteTask = nil
+        rerouteMessage = nil
+        offRoute = OffRouteDetector()
+    }
+
+
+    private func updateNavigationCamera(_ location: CLLocation, force: Bool = false) {
+        let course = location.course >= 0 && location.speed > 1 ? location.course : nil
+        let target = gps.heading ?? course ?? navigationHeading ?? 0
+        let heading: CLLocationDirection
+        if !rotateNavigationMap {
+            heading = 0
+        } else if let previous = navigationHeading, !force {
+            // Use the shortest turn across north and damp small compass swings.
+            let delta = headingDelta(from: previous, to: target)
+            let next = abs(delta) < 1 ? target : previous + delta * (abs(delta) >= 35 ? 0.45 : 0.25)
+            heading = (next + 360).truncatingRemainder(dividingBy: 360)
+        } else {
+            heading = target
+        }
+        if navigationHeading != heading { navigationHeading = heading }
+
+        let turned = presentedHeading.map { abs(headingDelta(from: $0, to: heading)) >= 3 } ?? true
+        let moved = cameraLocation.map { location.distance(from: $0) >= 5 } ?? true
+        guard force || turned || moved else { return }
+
+        let shouldAnimate = cameraLocation != nil && !reduceMotion
+        presentedHeading = heading
+        cameraLocation = location
+        withAnimation(shouldAnimate ? .easeOut(duration: 0.28) : nil) {
+            camera = .camera(MapCamera(centerCoordinate: location.coordinate,
+                                       distance: 650, heading: heading, pitch: 50))
+        }
+    }
+
+    private func headingDelta(from previous: CLLocationDirection, to target: CLLocationDirection) -> Double {
+        (target - previous + 540).truncatingRemainder(dividingBy: 360) - 180
     }
 
 
     // MARK: - Distance to Navigation Step
 
     private func distanceToEnd(
-        of step: MKRoute.Step,
+        of step: BikeRoute.Step,
         from location: CLLocation
     ) -> Double {
-
-        let polyline = step.polyline
-
-        guard polyline.pointCount > 0 else {
-            return 0
-        }
-
-        let coordinate = polyline.points()[
-            polyline.pointCount - 1
-        ].coordinate
-
-        let endpoint = CLLocation(
-            latitude: coordinate.latitude,
-            longitude: coordinate.longitude
-        )
-
+        let endpoint = CLLocation(latitude: step.end.latitude, longitude: step.end.longitude)
         return location.distance(from: endpoint)
     }
 
@@ -1003,8 +1399,9 @@ struct ContentView: View {
 
     private func stopNavigation() {
 
+        cancelReroute()
         navigating = false
-        showRouteOverview()
+        previewFitRequest += 1
     }
 
 
@@ -1026,24 +1423,6 @@ struct ContentView: View {
         )
     }
 
-    private func showRouteOverview() {
-
-        guard let route = route else { return }
-
-        let rect = route.polyline.boundingMapRect
-
-        let paddingX = max(rect.size.width * 0.20, 500)
-        let paddingY = max(rect.size.height * 0.20, 500)
-
-        camera = .rect(
-            rect.insetBy(
-                dx: -paddingX,
-                dy: -paddingY
-            )
-        )
-    }
-
-
     // MARK: - Clear Route
 
     private func clearRoute() {
@@ -1051,6 +1430,7 @@ struct ContentView: View {
         navigating = false
         arrived = false
         route = nil
+        previewStartCoordinate = nil
         routeOptions = []
         selectedRouteIndex = 0
         destination = nil
@@ -1076,5 +1456,138 @@ struct ContentView: View {
         }
 
         return "\(Int(distance)) m"
+    }
+}
+
+
+private struct RouteOverviewMap: UIViewRepresentable {
+    let polyline: MKPolyline
+    let start: CLLocationCoordinate2D
+    let destination: CLLocationCoordinate2D
+    let destinationName: String
+    let fitRequest: Int
+
+    func makeCoordinator() -> Coordinator {
+        Coordinator()
+    }
+
+    func makeUIView(context: Context) -> OverviewMapView {
+        let overview = OverviewMapView(frame: .zero)
+        overview.map.delegate = context.coordinator
+        return overview
+    }
+
+    func updateUIView(_ map: OverviewMapView, context: Context) {
+        map.show(polyline, from: start, to: destination,
+                 destinationName: destinationName, fitRequest: fitRequest)
+    }
+
+    final class OverviewMapView: UIView {
+        let map = MKMapView(frame: .zero)
+        private var route: MKPolyline?
+        private var endpoints: [Endpoint] = []
+        private var routeBounds: MKMapRect = .null
+        private var fittedSize: CGSize = .zero
+        private var fitRequest: Int?
+
+        override init(frame: CGRect) {
+            super.init(frame: frame)
+            map.showsUserLocation = true
+            map.showsCompass = false
+            map.isRotateEnabled = false
+            map.isPitchEnabled = false
+            addSubview(map)
+        }
+
+        required init?(coder: NSCoder) {
+            return nil
+        }
+
+        func show(_ polyline: MKPolyline, from start: CLLocationCoordinate2D,
+                  to destination: CLLocationCoordinate2D, destinationName: String, fitRequest: Int) {
+            if route !== polyline {
+                if let route { map.removeOverlay(route) }
+                map.removeAnnotations(endpoints)
+
+                route = polyline
+                endpoints = [
+                    Endpoint(start, title: "Start", isStart: true),
+                    Endpoint(destination, title: destinationName, isStart: false)
+                ]
+                map.addOverlay(polyline, level: .aboveRoads)
+                map.addAnnotations(endpoints)
+
+                let startPoint = MKMapPoint(start)
+                let endPoint = MKMapPoint(destination)
+                let endpointBounds = MKMapRect(x: min(startPoint.x, endPoint.x), y: min(startPoint.y, endPoint.y),
+                                              width: max(1, abs(startPoint.x - endPoint.x)),
+                                              height: max(1, abs(startPoint.y - endPoint.y)))
+                let combined = polyline.boundingMapRect.union(endpointBounds)
+                let minimumSpan = 140 * MKMapPointsPerMeterAtLatitude(start.latitude)
+                routeBounds = combined.insetBy(dx: -max(0, minimumSpan - combined.width) / 2,
+                                               dy: -max(0, minimumSpan - combined.height) / 2)
+                fittedSize = .zero
+            }
+
+            if self.fitRequest != fitRequest {
+                self.fitRequest = fitRequest
+                fittedSize = .zero
+            }
+            if fittedSize != bounds.size { setNeedsLayout() }
+        }
+
+        override func layoutSubviews() {
+            super.layoutSubviews()
+            map.frame = bounds
+            let size = bounds.size
+            guard size.width > 0, size.height > 0, size != fittedSize, !routeBounds.isNull else { return }
+
+            // The map may gain or lose height when the summary, keyboard or safe area changes.
+            // Fit after layout, leaving enough screen space for the endpoint pins.
+            fittedSize = size
+            let horizontal = min(30, size.width * 0.12)
+            let padding = UIEdgeInsets(top: min(52, size.height * 0.25), left: horizontal,
+                                      bottom: min(26, size.height * 0.15), right: horizontal)
+            map.setVisibleMapRect(routeBounds, edgePadding: padding, animated: false)
+        }
+    }
+
+    private final class Endpoint: NSObject, MKAnnotation {
+        let coordinate: CLLocationCoordinate2D
+        let title: String?
+        let isStart: Bool
+
+        init(_ coordinate: CLLocationCoordinate2D, title: String, isStart: Bool) {
+            self.coordinate = coordinate
+            self.title = title
+            self.isStart = isStart
+        }
+    }
+
+    final class Coordinator: NSObject, MKMapViewDelegate {
+        func mapView(_ mapView: MKMapView, rendererFor overlay: MKOverlay) -> MKOverlayRenderer {
+            guard let line = overlay as? MKPolyline else { return MKOverlayRenderer(overlay: overlay) }
+            let renderer = MKPolylineRenderer(polyline: line)
+            renderer.strokeColor = .systemBlue
+            renderer.lineWidth = 6
+            renderer.lineJoin = .round
+            renderer.lineCap = .round
+            return renderer
+        }
+
+        func mapView(_ mapView: MKMapView, viewFor annotation: MKAnnotation) -> MKAnnotationView? {
+            guard let endpoint = annotation as? Endpoint else { return nil }
+            let identifier = "RouteEndpoint"
+            let marker = (mapView.dequeueReusableAnnotationView(withIdentifier: identifier) as? MKMarkerAnnotationView)
+                ?? MKMarkerAnnotationView(annotation: endpoint, reuseIdentifier: identifier)
+            marker.annotation = endpoint
+            marker.markerTintColor = endpoint.isStart ? .systemGreen : .systemRed
+            marker.glyphImage = UIImage(systemName: endpoint.isStart ? "bicycle" : "flag.fill")
+            marker.titleVisibility = .hidden
+            marker.displayPriority = .required
+            marker.collisionMode = .none
+            marker.canShowCallout = true
+            return marker
+        }
     }
 }

@@ -1,0 +1,33 @@
+name: Publish Adelaide routing tiles
+
+on:
+  push:
+    branches: [adelaide-routing-pilot]
+    paths: [.github/workflows/adelaide-tiles.yml, scripts/package_tiles.py]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  package:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - name: Package checksummed Valhalla tiles
+        run: |
+          curl -fsSL --retry 3 https://github.com/zodiac2026-82/BikeNav/releases/download/adelaide-pilot-data-v2/adelaide-tiles.tar -o "$RUNNER_TEMP/graph.tar"
+          python3 scripts/package_tiles.py "$RUNNER_TEMP/graph.tar" "$RUNNER_TEMP/tiles"
+      - name: Publish tiles
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          tag=adelaide-routing-tiles-v1
+          if gh release view "$tag" >/dev/null 2>&1; then
+            exit 0
+          fi
+          gh release create "$tag" "$RUNNER_TEMP"/tiles/* \
+            --target "$GITHUB_SHA" --prerelease --latest=false \
+            --title "Adelaide OSM routing tiles" \
+            --notes "Routing data © OpenStreetMap contributors, distributed under the [Open Database License](https://www.openstreetmap.org/copyright). These tiles use the same Adelaide graph as the [v2 release, which includes the source OSM extract](https://github.com/zodiac2026-82/BikeNav/releases/tag/adelaide-pilot-data-v2)."

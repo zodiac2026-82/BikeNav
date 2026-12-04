@@ -1,5 +1,10 @@
 name: BikeNav
 
+packages:
+  ValhallaMobile:
+    url: https://github.com/Rallista/valhalla-mobile.git
+    exactVersion: 0.6.6
+
 targets:
   BikeNav:
     type: application
@@ -8,8 +13,19 @@ targets:
     sources:
       - ContentView.swift
       - BikeNavApp.swift
+      - AdelaideRouter.swift
+      - BikeRoute.swift
+      - OffRouteDetector.swift
+      - path: Assets.xcassets
+        buildPhase: resources
+      - path: VendorLicenses
+        buildPhase: resources
+    dependencies:
+      - package: ValhallaMobile
+        product: Valhalla
     settings:
       base:
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
         PRODUCT_BUNDLE_IDENTIFIER: com.zodiac202682.bikenav
         MARKETING_VERSION: "0.1"
         CURRENT_PROJECT_VERSION: "1"
