@@ -75,11 +75,64 @@ final class LocationManager: NSObject,
 }
 
 
+// MARK: - Destination Autocomplete
+
+final class DestinationAutocomplete: NSObject, ObservableObject,
+                                     MKLocalSearchCompleterDelegate {
+    @Published private(set) var results: [MKLocalSearchCompletion] = []
+
+    private let completer = MKLocalSearchCompleter()
+    private var fragment = ""
+
+    override init() {
+        super.init()
+        completer.delegate = self
+        completer.resultTypes = [.address, .pointOfInterest]
+    }
+
+    func update(_ text: String, near coordinate: CLLocationCoordinate2D) {
+        let query = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard query.count >= 2 else {
+            clear()
+            return
+        }
+
+        guard query != fragment else { return }
+        results = []
+        fragment = query
+        completer.region = MKCoordinateRegion(
+            center: coordinate,
+            latitudinalMeters: 30000,
+            longitudinalMeters: 30000
+        )
+        completer.queryFragment = query
+    }
+
+    func clear() {
+        fragment = ""
+        completer.cancel()
+        completer.queryFragment = ""
+        results = []
+    }
+
+    func completerDidUpdateResults(_ completer: MKLocalSearchCompleter) {
+        guard !fragment.isEmpty else { return }
+        results = Array(completer.results.prefix(5))
+    }
+
+    func completer(_ completer: MKLocalSearchCompleter, didFailWithError error: Error) {
+        results = []
+    }
+}
+
+
 // MARK: - Main Application View
 
 struct ContentView: View {
 
     @StateObject private var gps = LocationManager()
+    @StateObject private var autocomplete = DestinationAutocomplete()
+    @FocusState private var destinationFocused: Bool
 
     // Default location for testing without GPS
     private let demoStart = CLLocationCoordinate2D(
@@ -93,6 +146,8 @@ struct ContentView: View {
     @State private var destination: MKMapItem?
 
     @State private var route: MKRoute?
+    @State private var routeOptions: [MKRoute] = []
+    @State private var selectedRouteIndex = 0
     @State private var steps: [MKRoute.Step] = []
     @State private var currentStep = 0
 
@@ -259,6 +314,19 @@ struct ContentView: View {
                     "Enter destination",
                     text: $destinationText
                 )
+                .focused($destinationFocused)
+                .disabled(calculating)
+                .onChange(of: destinationText) { _, text in
+                    guard destinationFocused, !calculating else { return }
+                    autocomplete.update(text, near: gps.location?.coordinate ?? demoStart)
+                }
+                .onChange(of: destinationFocused) { _, focused in
+                    if focused && !calculating {
+                        autocomplete.update(destinationText, near: gps.location?.coordinate ?? demoStart)
+                    } else {
+                        autocomplete.clear()
+                    }
+                }
                 .autocorrectionDisabled()
                 .submitLabel(.search)
                 .onSubmit {
@@ -285,6 +353,36 @@ struct ContentView: View {
             .padding(12)
             .background(Color.gray.opacity(0.12))
             .clipShape(RoundedRectangle(cornerRadius: 10))
+
+            if destinationFocused && !calculating && !autocomplete.results.isEmpty {
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 0) {
+                        ForEach(autocomplete.results, id: \.self) { suggestion in
+                            Button {
+                                Task {
+                                    await calculateRoute(completion: suggestion)
+                                }
+                            } label: {
+                                VStack(alignment: .leading, spacing: 3) {
+                                    Text(suggestion.title)
+                                        .foregroundStyle(.primary)
+
+                                    if !suggestion.subtitle.isEmpty {
+                                        Text(suggestion.subtitle)
+                                            .font(.caption)
+                                            .foregroundStyle(.secondary)
+                                    }
+                                }
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .padding(.vertical, 8)
+                                .contentShape(Rectangle())
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+                }
+                .frame(maxHeight: 155)
+            }
 
             Button {
 
@@ -385,6 +483,21 @@ struct ContentView: View {
                     Text("Estimated time")
                         .font(.caption)
                         .foregroundStyle(.secondary)
+                }
+            }
+
+            if routeOptions.count > 1 {
+                Picker("Cycling route", selection: $selectedRouteIndex) {
+                    ForEach(routeOptions.indices, id: \.self) { index in
+                        let option = routeOptions[index]
+                        let minutes = max(1, Int(option.expectedTravelTime / 60))
+                        Text("Route \(index + 1) · \(formatDistance(option.distance)) · \(minutes) min")
+                            .tag(index)
+                    }
+                }
+                .onChange(of: selectedRouteIndex) { _, index in
+                    guard routeOptions.indices.contains(index) else { return }
+                    selectRoute(routeOptions[index])
                 }
             }
 
@@ -516,14 +629,24 @@ struct ContentView: View {
 
     // MARK: - Calculate Bicycle Route
 
-    private func calculateRoute() async {
+    private func calculateRoute(completion: MKLocalSearchCompletion? = nil) async {
 
-        guard !calculating else { return }
+        let query = destinationText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !calculating, completion != nil || !query.isEmpty else { return }
 
         calculating = true
+        destinationFocused = false
+        autocomplete.clear()
+        if let completion {
+            destinationText = [completion.title, completion.subtitle]
+                .filter { !$0.isEmpty }
+                .joined(separator: ", ")
+        }
         errorMessage = ""
         arrived = false
         route = nil
+        routeOptions = []
+        selectedRouteIndex = 0
         destination = nil
         steps = []
         currentStep = 0
@@ -543,10 +666,13 @@ struct ContentView: View {
 
             // Search for the destination
 
-            let searchRequest = MKLocalSearch.Request()
-
-            searchRequest.naturalLanguageQuery =
-                destinationText
+            let searchRequest: MKLocalSearch.Request
+            if let completion {
+                searchRequest = MKLocalSearch.Request(completion: completion)
+            } else {
+                searchRequest = MKLocalSearch.Request()
+                searchRequest.naturalLanguageQuery = query
+            }
 
             searchRequest.region = MKCoordinateRegion(
                 center: startCoordinate,
@@ -583,7 +709,7 @@ struct ContentView: View {
             // Requires iPadOS / iOS 26 or newer
 
             request.transportType = .cycling
-            request.requestsAlternateRoutes = false
+            request.requestsAlternateRoutes = true
 
             let response = try await MKDirections(
                 request: request
@@ -595,26 +721,26 @@ struct ContentView: View {
                 return
             }
 
-            route = calculatedRoute
-
-            // Store navigation instructions
-
-            steps = calculatedRoute.steps.filter {
-                !$0.instructions.isEmpty &&
-                $0.polyline.pointCount > 0
-            }
-
-            currentStep = 0
-
-            // Zoom out to display the complete route
-
-            showRouteOverview()
+            routeOptions = response.routes
+            selectRoute(calculatedRoute)
 
         } catch {
 
             errorMessage =
                 "Routing failed: \(error.localizedDescription)"
         }
+    }
+
+
+    private func selectRoute(_ selected: MKRoute) {
+        route = selected
+        steps = selected.steps.filter {
+            !$0.instructions.isEmpty && $0.polyline.pointCount > 0
+        }
+        currentStep = 0
+        distanceToStep = 0
+        arrived = false
+        showRouteOverview()
     }
 
 
@@ -805,6 +931,8 @@ struct ContentView: View {
         navigating = false
         arrived = false
         route = nil
+        routeOptions = []
+        selectedRouteIndex = 0
         destination = nil
         steps = []
         currentStep = 0
