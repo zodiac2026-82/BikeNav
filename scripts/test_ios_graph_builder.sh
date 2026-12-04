@@ -12,12 +12,24 @@ git -C "$work/vcpkg" checkout --detach "$baseline"
 git clone --depth 1 --branch 0.6.6 --recurse-submodules --shallow-submodules \
   https://github.com/Rallista/valhalla-mobile.git "$work/valhalla-mobile"
 
-python3 - "$work/valhalla-mobile/src" <<'PY'
+mkdir -p "$work/overlay-ports"
+cp -R "$work/vcpkg/ports/libspatialite" "$work/overlay-ports/libspatialite"
+python3 - "$work/valhalla-mobile/src" "$work/overlay-ports/libspatialite/vcpkg.json" <<'PY'
 import json
 from pathlib import Path
 import sys
 
 source = Path(sys.argv[1])
+spatialite_path = Path(sys.argv[2])
+spatialite = json.loads(spatialite_path.read_text())
+assert "proj" in spatialite["dependencies"]
+# Local coordinate transforms need PROJ's core, with no HTTP client or TIFF grids.
+spatialite["dependencies"] = [
+    {"name": "proj", "default-features": False} if dep == "proj" else dep
+    for dep in spatialite["dependencies"]
+]
+spatialite_path.write_text(json.dumps(spatialite, indent=2))
+
 manifest_path = source / "vcpkg.json"
 manifest = json.loads(manifest_path.read_text())
 manifest["dependencies"].extend([
@@ -71,12 +83,27 @@ printf '%s\n' 'set(VCPKG_TARGET_ARCHITECTURE arm64)' \
   'set(VCPKG_CRT_LINKAGE dynamic)' 'set(VCPKG_LIBRARY_LINKAGE static)' \
   'set(VCPKG_CMAKE_SYSTEM_NAME iOS)' 'set(VCPKG_OSX_DEPLOYMENT_TARGET 26.0)' \
   'set(VCPKG_BUILD_TYPE release)' > "$work/release-triplets/arm64-ios.cmake"
+host_triplet=arm64-osx
+if [[ "$(uname -m)" == x86_64 ]]; then
+  host_triplet=x64-osx
+fi
+for triplet_dir in "$work/vcpkg/triplets" "$work/vcpkg/triplets/community"; do
+  if [[ -f "$triplet_dir/$host_triplet.cmake" ]]; then
+    printf '%s\n' "include(\"$triplet_dir/$host_triplet.cmake\")" \
+      'set(VCPKG_BUILD_TYPE release)' > "$work/release-triplets/$host_triplet.cmake"
+    break
+  fi
+done
 cmake -G Ninja -S "$work/valhalla-mobile/src" -B "$work/build" \
   -DCMAKE_MAKE_PROGRAM="$(command -v ninja)" -DCMAKE_BUILD_TYPE=Release \
   -DCMAKE_TOOLCHAIN_FILE="$work/vcpkg/scripts/buildsystems/vcpkg.cmake" \
-  -DVCPKG_TARGET_TRIPLET=arm64-ios \
+  -DVCPKG_TARGET_TRIPLET=arm64-ios -DVCPKG_HOST_TRIPLET="$host_triplet" \
+  -DVCPKG_OVERLAY_PORTS="$work/overlay-ports" \
   -DVCPKG_OVERLAY_TRIPLETS="$work/release-triplets;$work/valhalla-mobile/triplets" \
   -DCMAKE_SYSTEM_NAME=iOS -DCMAKE_OSX_SYSROOT=iphoneos \
   -DCMAKE_OSX_ARCHITECTURES=arm64 -DCMAKE_OSX_DEPLOYMENT_TARGET=26.0
-cmake --build "$work/build" --target graph-builder-link-test --parallel 4
-file "$work/build/graph-builder-link-test"
+# CI saves the dependency cache before linking so it survives link failures.
+if [[ "${2:-}" != configure ]]; then
+  cmake --build "$work/build" --target graph-builder-link-test --parallel "$(sysctl -n hw.ncpu)"
+  file "$work/build/graph-builder-link-test"
+fi

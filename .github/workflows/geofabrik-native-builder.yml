@@ -13,13 +13,39 @@ permissions:
 
 jobs:
   compile:
-    runs-on: macos-26-intel
-    timeout-minutes: 30
+    runs-on: macos-26
+    timeout-minutes: 55
     steps:
       - uses: actions/checkout@v4
 
       - name: Install build tools
         run: brew install cmake ninja pkgconf automake libtool
 
-      - name: Test graph-builder linkage for iPhone
-        run: bash scripts/test_ios_graph_builder.sh "$RUNNER_TEMP/graph-builder"
+      - name: Identify SDK and prepare cache
+        id: sdk
+        run: |
+          echo "version=$(xcrun --sdk iphoneos --show-sdk-build-version)" >> "$GITHUB_OUTPUT"
+          mkdir -p "$RUNNER_TEMP/vcpkg-binaries"
+
+      - uses: actions/cache/restore@v4
+        id: vcpkg
+        with:
+          path: ${{ runner.temp }}/vcpkg-binaries
+          key: ios-graph-vcpkg-v1-${{ runner.arch }}-${{ steps.sdk.outputs.version }}-${{ hashFiles('scripts/test_ios_graph_builder.sh') }}
+          restore-keys: ios-graph-vcpkg-v1-${{ runner.arch }}-${{ steps.sdk.outputs.version }}-
+
+      - name: Configure graph builder and compile dependencies
+        env:
+          VCPKG_BINARY_SOURCES: clear;files,${{ runner.temp }}/vcpkg-binaries,readwrite
+        run: bash scripts/test_ios_graph_builder.sh "$RUNNER_TEMP/graph-builder" configure
+
+      - uses: actions/cache/save@v4
+        if: always() && !cancelled() && steps.vcpkg.outputs.cache-hit != 'true'
+        with:
+          path: ${{ runner.temp }}/vcpkg-binaries
+          key: ${{ steps.vcpkg.outputs.cache-primary-key }}
+
+      - name: Link graph-builder test for iPhone
+        run: |
+          cmake --build "$RUNNER_TEMP/graph-builder/build" --target graph-builder-link-test --parallel "$(sysctl -n hw.ncpu)"
+          file "$RUNNER_TEMP/graph-builder/build/graph-builder-link-test"
