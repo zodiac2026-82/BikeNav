@@ -19,7 +19,11 @@ jobs:
       - uses: actions/checkout@v4
 
       - name: Install build tools
-        run: brew install cmake ninja pkgconf automake libtool
+        run: |
+          brew install cmake ninja pkgconf autoconf autoconf-archive automake libtool
+          mkdir -p "$RUNNER_TEMP/build-tools"
+          ln -s "$(brew --prefix libtool)/bin/glibtoolize" "$RUNNER_TEMP/build-tools/libtoolize"
+          echo "$RUNNER_TEMP/build-tools" >> "$GITHUB_PATH"
 
       - name: Identify SDK and prepare cache
         id: sdk
@@ -31,7 +35,7 @@ jobs:
         id: vcpkg
         with:
           path: ${{ runner.temp }}/vcpkg-binaries
-          key: ios-graph-vcpkg-v1-${{ runner.arch }}-${{ steps.sdk.outputs.version }}-${{ hashFiles('scripts/test_ios_graph_builder.sh') }}
+          key: ios-graph-vcpkg-v1-${{ runner.arch }}-${{ steps.sdk.outputs.version }}-${{ hashFiles('scripts/test_ios_graph_builder.sh', '.github/workflows/geofabrik-native-builder.yml') }}
           restore-keys: ios-graph-vcpkg-v1-${{ runner.arch }}-${{ steps.sdk.outputs.version }}-
 
       - name: Configure graph builder and compile dependencies

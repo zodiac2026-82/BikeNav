@@ -14,7 +14,8 @@ git clone --depth 1 --branch 0.6.6 --recurse-submodules --shallow-submodules \
 
 mkdir -p "$work/overlay-ports"
 cp -R "$work/vcpkg/ports/libspatialite" "$work/overlay-ports/libspatialite"
-python3 - "$work/valhalla-mobile/src" "$work/overlay-ports/libspatialite/vcpkg.json" <<'PY'
+cp -R "$work/vcpkg/ports/proj" "$work/overlay-ports/proj"
+python3 - "$work/valhalla-mobile/src" "$work/overlay-ports/libspatialite/vcpkg.json" "$work/overlay-ports/proj/vcpkg.json" <<'PY'
 import json
 from pathlib import Path
 import sys
@@ -29,11 +30,17 @@ spatialite["dependencies"] = [
     for dep in spatialite["dependencies"]
 ]
 spatialite_path.write_text(json.dumps(spatialite, indent=2))
+proj_path = Path(sys.argv[3])
+proj = json.loads(proj_path.read_text())
+proj["default-features"] = []
+proj_path.write_text(json.dumps(proj, indent=2))
 
 manifest_path = source / "vcpkg.json"
 manifest = json.loads(manifest_path.read_text())
 manifest["dependencies"].extend([
-    "luajit", "geos", "openssl", "sqlite3", {"name": "libspatialite", "default-features": False}
+    "luajit", "geos", "openssl", "sqlite3",
+    {"name": "proj", "default-features": False},
+    {"name": "libspatialite", "default-features": False}
 ])
 manifest_path.write_text(json.dumps(manifest, indent=2))
 
