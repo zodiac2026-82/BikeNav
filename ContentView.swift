@@ -365,7 +365,7 @@ struct ContentView: View {
             }
         }
         .task { await osmPreparation.restore() }
-        .onChange(of: customStart.map { MKMapPoint($0.location.coordinate) }) {
+        .onChange(of: customStart.map { [$0.location.coordinate.latitude, $0.location.coordinate.longitude] }) {
             if gps.location == nil, let customStart {
                 Task { await osmPreparation.offer(customStart.location.coordinate) }
             }
