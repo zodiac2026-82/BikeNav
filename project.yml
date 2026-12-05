@@ -10,6 +10,7 @@ targets:
       - BikeNavApp.swift
       - GeofabrikExtract.swift
       - GeofabrikRouter.swift
+      - OSMPreparation.swift
       - BikeRoute.swift
       - RouteElevation.swift
       - RoutingDiagnostics.swift

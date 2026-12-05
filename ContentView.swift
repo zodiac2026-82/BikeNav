@@ -256,7 +256,10 @@ struct ContentView: View {
     @AppStorage("avoidHighways") private var avoidHighways = false
     @State private var steps: [BikeRoute.Step] = []
     @State private var osmRouter = GeofabrikRouter()
-    @AppStorage("useOSMRouting") private var useOSMRouting = false
+    @ObservedObject private var osmPreparation = OSMPreparation.shared
+    @State private var offeredOSMLocation = false
+    @AppStorage("useOSMRouting") private var prefersOSMRouting = false
+    private var useOSMRouting: Bool { prefersOSMRouting && osmPreparation.isReady }
     @State private var currentStep = 0
 
     @State private var navigating = false
@@ -341,6 +344,11 @@ struct ContentView: View {
             gps.$location.compactMap { $0 }
         ) { location in
 
+            if !offeredOSMLocation, !osmPreparation.isReady {
+                offeredOSMLocation = true
+                Task { await osmPreparation.offer(location.coordinate) }
+            }
+
             if navigating {
                 updateNavigation(location)
 
@@ -354,6 +362,12 @@ struct ContentView: View {
                         longitudinalMeters: 1500
                     )
                 )
+            }
+        }
+        .task { await osmPreparation.restore() }
+        .onChange(of: customStart.map { MKMapPoint($0.location.coordinate) }) {
+            if gps.location == nil, let customStart {
+                Task { await osmPreparation.offer(customStart.location.coordinate) }
             }
         }
         .sheet(isPresented: $showingRouteDetails) {
@@ -504,6 +518,7 @@ struct ContentView: View {
                     }
                 }
                 .disabled(calculating)
+                osmDownloadStatus
             }
 
             ViewThatFits(in: .horizontal) {
@@ -557,9 +572,48 @@ struct ContentView: View {
 
     @ViewBuilder
     private var routingPreferences: some View {
-        compactToggle("OSM routing", isOn: $useOSMRouting)
-            .accessibilityHint("Downloads a Geofabrik region and builds a local cycling graph")
+        compactToggle("OSM routing", isOn: Binding(get: { useOSMRouting }, set: { prefersOSMRouting = $0 }))
+            .disabled(!osmPreparation.isReady)
+            .accessibilityHint(osmPreparation.isReady ? "Uses downloaded Geofabrik data" : "Available after the regional download")
         compactToggle(useOSMRouting ? "Prefer quieter roads" : "Avoid highways", isOn: $avoidHighways)
+    }
+
+    @ViewBuilder
+    private var osmDownloadStatus: some View {
+        switch osmPreparation.status {
+        case .waiting:
+            Text("OSM download starts once your location is available or you choose a starting point.")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+        case .finding:
+            ProgressView("Finding OSM data for this area…")
+                .font(.caption)
+        case .downloading(let received, let expected):
+            if expected > 0 {
+                ProgressView(value: min(1, Double(received) / Double(expected))) {
+                    Text("Downloading OSM data")
+                } currentValueLabel: {
+                    Text("\(Int(min(100, Double(received) * 100 / Double(expected))))%")
+                        .monospacedDigit()
+                }
+                .font(.caption)
+            } else {
+                ProgressView(received > 0
+                             ? "Downloading OSM data (\(ByteCountFormatter.string(fromByteCount: received, countStyle: .file)))"
+                             : "Starting OSM download…")
+                    .font(.caption)
+            }
+        case .failed:
+            HStack {
+                Text("OSM download failed.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                Button("Retry") { Task { await osmPreparation.retry() } }
+                    .font(.caption.weight(.semibold))
+            }
+        case .ready:
+            EmptyView()
+        }
     }
 
     private func compactToggle(_ title: String, isOn: Binding<Bool>) -> some View {
@@ -1097,7 +1151,7 @@ struct ContentView: View {
     // MARK: - Calculate Bicycle Route
 
     private func refreshPreview() {
-        guard !calculating, route != nil, let destination else { return }
+        guard !navigating, !calculating, route != nil, let destination else { return }
         Task {
             await calculateRoute(resolvedDestination: destination)
         }

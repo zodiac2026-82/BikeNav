@@ -77,15 +77,37 @@ struct GeofabrikExtracts {
         }
     }
 
+    static func extractFile(_ id: String, in directory: URL) throws -> URL {
+        guard id.range(of: #"^[A-Za-z0-9_-]+$"#, options: .regularExpression) != nil else {
+            throw URLError(.badURL)
+        }
+        return directory.appendingPathComponent(id + ".osm.pbf")
+    }
+
+    static func freshExtract(_ url: URL) -> Bool {
+        guard let modified = try? url.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate
+        else { return false }
+        return Date().timeIntervalSince(modified) < 30 * 24 * 60 * 60
+    }
+
+    // Background URLSession follows redirects itself. Resolve Geofabrik's dated
+    // file over HTTPS before scheduling the background transfer.
+    func backgroundURL(for extract: Extract) async throws -> URL {
+        guard Self.isSource(extract.url) else { throw URLError(.badURL) }
+        let session = URLSession(configuration: .ephemeral, delegate: SecureRedirects(), delegateQueue: nil)
+        defer { session.finishTasksAndInvalidate() }
+        var request = URLRequest(url: extract.url)
+        request.httpMethod = "HEAD"
+        let (_, response) = try await session.data(for: request)
+        guard (response as? HTTPURLResponse)?.statusCode == 200,
+              let finalURL = response.url, Self.isSource(finalURL) else { throw URLError(.badServerResponse) }
+        return finalURL
+    }
+
     func download(_ extract: Extract, to directory: URL, record: (String) -> Void) async throws -> URL {
-        guard Self.isSource(extract.url),
-              extract.id.range(of: #"^[A-Za-z0-9_-]+$"#, options: .regularExpression) != nil
-        else { throw URLError(.badURL) }
-        let files = FileManager.default
-        try files.createDirectory(at: directory, withIntermediateDirectories: true)
-        let destination = directory.appendingPathComponent(extract.id + ".osm.pbf")
-        if let modified = try? destination.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate,
-           Date().timeIntervalSince(modified) < 30 * 24 * 60 * 60 {
+        guard Self.isSource(extract.url) else { throw URLError(.badURL) }
+        let destination = try Self.extractFile(extract.id, in: directory)
+        if Self.freshExtract(destination) {
             let bytes = (try? destination.resourceValues(forKeys: [.fileSizeKey]))?.fileSize ?? 0
             record("extract.cache.hit bytes=\(bytes)")
             return destination
@@ -96,15 +118,24 @@ struct GeofabrikExtracts {
         let (temporary, response) = try await session.download(from: extract.url)
         let bytes = (try? temporary.resourceValues(forKeys: [.fileSizeKey]))?.fileSize ?? 0
         record("extract.download.end bytes=\(bytes) status=\((response as? HTTPURLResponse)?.statusCode ?? 0)")
-        defer { try? files.removeItem(at: temporary) }
+        defer { try? FileManager.default.removeItem(at: temporary) }
+        try Self.saveDownload(temporary, response: response, to: destination)
+        record("extract.save.end")
+        return destination
+    }
+
+    static func saveDownload(_ temporary: URL, response: URLResponse?, to destination: URL) throws {
         guard (response as? HTTPURLResponse)?.statusCode == 200,
-              let finalURL = response.url, Self.isSource(finalURL) else { throw URLError(.badServerResponse) }
+              let finalURL = response?.url, Self.isSource(finalURL) else { throw URLError(.badServerResponse) }
 
         let handle = try FileHandle(forReadingFrom: temporary)
         defer { try? handle.close() }
         guard let header = try handle.read(upToCount: 64),
               header.range(of: Data("OSMHeader".utf8)) != nil else { throw URLError(.cannotDecodeRawData) }
 
+        let files = FileManager.default
+        let directory = destination.deletingLastPathComponent()
+        try files.createDirectory(at: directory, withIntermediateDirectories: true)
         let staging = directory.appendingPathComponent(UUID().uuidString + ".pbf")
         defer { try? files.removeItem(at: staging) }
         try files.moveItem(at: temporary, to: staging)
@@ -114,8 +145,6 @@ struct GeofabrikExtracts {
         } else {
             try files.moveItem(at: staging, to: destination)
         }
-        record("extract.save.end")
-        return destination
     }
 
     // Geofabrik sometimes redirects a latest URL to a dated extract using HTTP.
