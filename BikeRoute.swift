@@ -6,6 +6,7 @@ struct BikeRoute {
         let end: CLLocationCoordinate2D
     }
 
+    let id = UUID()
     let name: String
     let distance: Double
     let expectedTravelTime: TimeInterval
@@ -73,7 +74,9 @@ struct RideProgress {
         length = distance
     }
 
-    mutating func update(with point: MKMapPoint) {
+    mutating func update(with point: MKMapPoint) -> Double? {
+        guard !segments.isEmpty else { return nil }
+        var nearestDistance = Double.infinity
         var bestScore = Double.infinity
         var bestDistance = distanceCovered
         for segment in segments {
@@ -86,12 +89,15 @@ struct RideProgress {
                                        y: segment.start.y + dy * fraction)
             let position = segment.distanceAtStart + segment.length * fraction
             // Prefer nearby progress when two sections of a route cross or overlap.
-            let score = point.distance(to: projected) + min(30, abs(distanceCovered - position) * 0.02)
+            let distance = point.distance(to: projected)
+            nearestDistance = min(nearestDistance, distance)
+            let score = distance + min(30, abs(distanceCovered - position) * 0.02)
             if score < bestScore {
                 bestScore = score
                 bestDistance = position
             }
         }
         distanceCovered = bestDistance
+        return nearestDistance
     }
 }

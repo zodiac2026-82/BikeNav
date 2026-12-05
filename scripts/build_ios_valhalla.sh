@@ -2,6 +2,7 @@
 set -euo pipefail
 
 work="$1"
+root="$(cd "$(dirname "$0")/.." && pwd)"
 mkdir -p "$work"
 git clone --depth 1 --branch 2025.12.12 https://github.com/microsoft/vcpkg.git "$work/vcpkg"
 # The mobile package resolves ports from a different commit than its suggested CLI tag.
@@ -16,6 +17,7 @@ mkdir -p "$work/overlay-ports"
 cp -R "$work/vcpkg/ports/libspatialite" "$work/overlay-ports/libspatialite"
 cp -R "$work/vcpkg/ports/proj" "$work/overlay-ports/proj"
 cp -R "$work/vcpkg/ports/luajit" "$work/overlay-ports/luajit"
+cp "$root/NativeValhalla/BikeNavValhalla."{cc,h} "$work/valhalla-mobile/src/"
 python3 - "$work/valhalla-mobile/src" "$work/overlay-ports/libspatialite/vcpkg.json" "$work/overlay-ports/proj/vcpkg.json" "$work/overlay-ports/luajit" <<'PY'
 import json
 from pathlib import Path
@@ -90,8 +92,17 @@ cmake_path = source / "CMakeLists.txt"
 cmake = cmake_path.read_text()
 assert "set(ENABLE_DATA_TOOLS OFF)" in cmake
 cmake_path.write_text(cmake.replace("set(ENABLE_DATA_TOOLS OFF)", "set(ENABLE_DATA_TOOLS ON)") + """
-add_executable(graph-builder-link-test graph-builder-link-test.cc)
-target_link_libraries(graph-builder-link-test PRIVATE valhalla)
+add_library(BikeNavValhalla SHARED BikeNavValhalla.cc)
+set_target_properties(BikeNavValhalla PROPERTIES
+  FRAMEWORK TRUE
+  MACOSX_FRAMEWORK_IDENTIFIER com.zodiac202682.bikenav.valhalla
+  INSTALL_NAME_DIR "@rpath"
+  BUILD_WITH_INSTALL_NAME_DIR TRUE
+  CXX_VISIBILITY_PRESET hidden)
+target_include_directories(BikeNavValhalla PRIVATE
+  valhalla/third_party/libosmium/include
+  valhalla/third_party/protozero/include)
+target_link_libraries(BikeNavValhalla PRIVATE valhalla)
 """)
 
 # Desktop tools generate a separate timezone database. This link test builds neither that
@@ -103,30 +114,10 @@ end = upstream.index("  pkg_check_modules(LuaJIT", start)
 upstream = upstream[:start] + upstream[end:]
 upstream_path.write_text(upstream)
 
-(source / "graph-builder-link-test.cc").write_text("""
-#include <boost/property_tree/json_parser.hpp>
-#include <valhalla/mjolnir/util.h>
-#include <exception>
-#include <iostream>
-#include <string>
 
-int main(int argc, char** argv) {
-  if (argc != 3) {
-    return 2;
-  }
-  try {
-    boost::property_tree::ptree config;
-    boost::property_tree::read_json(argv[1], config);
-    return valhalla::mjolnir::build_tile_set(config, {std::string(argv[2])}) ? 0 : 1;
-  } catch (const std::exception& error) {
-    std::cerr << error.what();
-    return 1;
-  }
-}
-""")
 PY
 
-# The probe links a Release executable and does not need a second dependency build.
+# The application links a Release framework and does not need a Debug dependency build.
 mkdir -p "$work/release-triplets"
 printf '%s\n' 'set(VCPKG_TARGET_ARCHITECTURE arm64)' \
   'set(VCPKG_CRT_LINKAGE dynamic)' 'set(VCPKG_LIBRARY_LINKAGE static)' \
@@ -144,7 +135,7 @@ for triplet_dir in "$work/vcpkg/triplets" "$work/vcpkg/triplets/community"; do
   fi
 done
 cmake -G Ninja -S "$work/valhalla-mobile/src" -B "$work/build" \
-  -DCMAKE_MAKE_PROGRAM="$(command -v ninja)" -DCMAKE_BUILD_TYPE=Release \
+  -DCMAKE_MAKE_PROGRAM="$(command -v ninja)" -DCMAKE_BUILD_TYPE=Release -DBUILD_SHARED_LIBS=OFF \
   -DCMAKE_TOOLCHAIN_FILE="$work/vcpkg/scripts/buildsystems/vcpkg.cmake" \
   -DVCPKG_TARGET_TRIPLET=arm64-ios -DVCPKG_HOST_TRIPLET="$host_triplet" \
   -DVCPKG_OVERLAY_PORTS="$work/overlay-ports" \
@@ -161,10 +152,7 @@ for symbol in _spatialite_init_ex _spatialite_cleanup_ex; do
   fi
 done
 
-# CI saves the dependency cache before linking so it survives link failures.
+# CI saves the dependency cache before compiling the application framework.
 if [[ "${2:-}" != configure ]]; then
-  cmake --build "$work/build" --target graph-builder-link-test --parallel "$(sysctl -n hw.ncpu)"
-  executable="$work/build/graph-builder-link-test.app/graph-builder-link-test"
-  test -x "$executable"
-  file "$executable"
+  cmake --build "$work/build" --target BikeNavValhalla --parallel "$(sysctl -n hw.ncpu)"
 fi

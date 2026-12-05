@@ -4,14 +4,14 @@ import FoundationNetworking
 #endif
 
 struct GeofabrikExtracts {
-    struct Window {
+    struct Window: Codable, Sendable {
         let south, west, north, east: Double
         fileprivate var corners: [[Double]] {
             [[west, south], [east, south], [east, north], [west, north]]
         }
     }
 
-    struct Extract {
+    struct Extract: Sendable {
         let id: String
         let url: URL
     }
@@ -41,11 +41,20 @@ struct GeofabrikExtracts {
         }
     }
 
-    func extracts(covering windows: [Window]) async throws -> [Extract?] {
+    func extracts(covering windows: [Window], indexDirectory: URL) async throws -> [Extract?] {
+        let cached = indexDirectory.appendingPathComponent("geofabrik-index.json")
+        if let modified = try? cached.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate,
+           Date().timeIntervalSince(modified) < 24 * 60 * 60,
+           let data = try? Data(contentsOf: cached),
+           let selections = try? Self.extracts(covering: windows, in: data) {
+            return selections
+        }
         let url = URL(string: "https://download.geofabrik.de/index-v1.json")!
         let (data, response) = try await URLSession.shared.data(from: url)
         guard (response as? HTTPURLResponse)?.statusCode == 200 else { throw URLError(.badServerResponse) }
-        return try Self.extracts(covering: windows, in: data)
+        let selections = try Self.extracts(covering: windows, in: data)
+        try data.write(to: cached, options: .atomic)
+        return selections
     }
 
     static func extracts(covering windows: [Window], in data: Data) throws -> [Extract?] {
@@ -88,6 +97,7 @@ struct GeofabrikExtracts {
         let staging = directory.appendingPathComponent(UUID().uuidString + ".pbf")
         defer { try? files.removeItem(at: staging) }
         try files.moveItem(at: temporary, to: staging)
+        try files.setAttributes([.modificationDate: Date()], ofItemAtPath: staging.path)
         if files.fileExists(atPath: destination.path) {
             _ = try files.replaceItemAt(destination, withItemAt: staging)
         } else {

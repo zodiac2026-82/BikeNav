@@ -3,7 +3,7 @@ name: Build BikeNav IPA
 on:
   workflow_dispatch:
   push:
-    branches: [main, adelaide-routing-pilot]
+    branches: [main, adelaide-routing-pilot, geofabrik-native-builder]
 
 permissions:
   contents: read
@@ -11,15 +11,101 @@ permissions:
 jobs:
   build:
     runs-on: macos-26-intel
-    timeout-minutes: 25
+    timeout-minutes: 65
     steps:
       - uses: actions/checkout@v4
+
+      - name: Check reroute detection
+        run: |
+          swiftc OffRouteDetector.swift Tests/OffRouteDetectorTests.swift -o "$RUNNER_TEMP/reroute-test"
+          "$RUNNER_TEMP/reroute-test"
+
+      - name: Check Geofabrik region selection
+        run: |
+          swiftc GeofabrikExtract.swift Tests/GeofabrikExtractTests.swift -o "$RUNNER_TEMP/geofabrik-test"
+          "$RUNNER_TEMP/geofabrik-test" Tests/Fixtures/geofabrik-index.json
+
+      - name: Install native build tools
+        run: |
+          brew install cmake ninja pkgconf autoconf autoconf-archive automake libtool xcodegen
+          mkdir -p "$RUNNER_TEMP/build-tools"
+          ln -s "$(brew --prefix libtool)/bin/glibtoolize" "$RUNNER_TEMP/build-tools/libtoolize"
+          echo "$RUNNER_TEMP/build-tools" >> "$GITHUB_PATH"
+
+      - name: Prepare dependency and framework caches
+        id: sdk
+        run: |
+          echo "version=$(xcrun --sdk iphoneos --show-sdk-build-version)" >> "$GITHUB_OUTPUT"
+          mkdir -p "$RUNNER_TEMP/vcpkg-binaries"
+
+      - uses: actions/cache/restore@v4
+        id: native
+        with:
+          path: |
+            NativeValhalla/BikeNavValhalla.framework
+            NativeValhalla/valhalla-default.json
+            NativeValhalla/upstream-licenses
+          key: bikenav-valhalla-v1-${{ runner.arch }}-${{ steps.sdk.outputs.version }}-${{ hashFiles('scripts/build_ios_valhalla.sh', 'NativeValhalla/*.cc', 'NativeValhalla/*.h') }}
+
+      - uses: actions/cache/restore@v4
+        if: steps.native.outputs.cache-hit != 'true'
+        id: vcpkg
+        with:
+          path: ${{ runner.temp }}/vcpkg-binaries
+          key: ios-graph-vcpkg-v1-${{ runner.arch }}-${{ steps.sdk.outputs.version }}-${{ hashFiles('scripts/build_ios_valhalla.sh') }}
+          restore-keys: ios-graph-vcpkg-v1-${{ runner.arch }}-${{ steps.sdk.outputs.version }}-
+
+      - name: Configure native Valhalla and compile dependencies
+        if: steps.native.outputs.cache-hit != 'true'
+        env:
+          VCPKG_BINARY_SOURCES: clear;files,${{ runner.temp }}/vcpkg-binaries,readwrite
+        run: bash scripts/build_ios_valhalla.sh "$RUNNER_TEMP/graph-builder" configure
+
+      - uses: actions/cache/save@v4
+        if: always() && !cancelled() && steps.native.outputs.cache-hit != 'true' && steps.vcpkg.outputs.cache-primary-key != '' && steps.vcpkg.outputs.cache-hit != 'true'
+        with:
+          path: ${{ runner.temp }}/vcpkg-binaries
+          key: ${{ steps.vcpkg.outputs.cache-primary-key }}
+
+      - name: Build and stage the native routing framework
+        if: steps.native.outputs.cache-hit != 'true'
+        run: |
+          work="$RUNNER_TEMP/graph-builder"
+          cmake --build "$work/build" --target BikeNavValhalla --parallel "$(sysctl -n hw.ncpu)"
+          cp -R "$work/build/BikeNavValhalla.framework" NativeValhalla/
+          python3 "$work/valhalla-mobile/src/valhalla/scripts/valhalla_build_config" > NativeValhalla/valhalla-default.json
+          mkdir -p NativeValhalla/upstream-licenses
+          for port in "$work/build/vcpkg_installed/arm64-ios/share/"*; do
+            if [[ -f "$port/copyright" ]]; then
+              cp "$port/copyright" "NativeValhalla/upstream-licenses/$(basename "$port").txt"
+            fi
+          done
+          cp "$work/valhalla-mobile/src/valhalla/third_party/libosmium/LICENSE" NativeValhalla/upstream-licenses/libosmium.txt
+          cp "$work/valhalla-mobile/src/valhalla/third_party/protozero/LICENSE" NativeValhalla/upstream-licenses/protozero.txt
+
+      - uses: actions/cache/save@v4
+        if: steps.native.outputs.cache-hit != 'true'
+        with:
+          path: |
+            NativeValhalla/BikeNavValhalla.framework
+            NativeValhalla/valhalla-default.json
+            NativeValhalla/upstream-licenses
+          key: ${{ steps.native.outputs.cache-primary-key }}
+
+      - name: Verify the native routing framework
+        run: |
+          binary=NativeValhalla/BikeNavValhalla.framework/BikeNavValhalla
+          test -f "$binary"
+          xcrun lipo -verify_arch arm64 "$binary"
+          xcrun otool -D "$binary" | grep -F '@rpath/BikeNavValhalla.framework/BikeNavValhalla'
+          xcrun nm -gU "$binary" | grep -E ' _bikenav_(build|route)_graph$'
+          test -s NativeValhalla/valhalla-default.json
 
       - name: Generate Xcode project
         run: |
           xcodebuild -version
-          brew install xcodegen
           mkdir -p VendorLicenses
+          cp -R NativeValhalla/upstream-licenses/. VendorLicenses/
           curl -fsSL --retry 3 https://raw.githubusercontent.com/Rallista/valhalla-mobile/0.6.6/LICENSE.md -o VendorLicenses/Valhalla-Mobile.txt
           curl -fsSL --retry 3 https://raw.githubusercontent.com/valhalla/valhalla/3.9.2/LICENSE.md -o VendorLicenses/Valhalla.txt
           xcodegen generate
@@ -39,6 +125,8 @@ jobs:
           app="$RUNNER_TEMP/BikeNavBuild/Build/Products/Release-iphoneos/BikeNav.app"
           test -f "$app/Info.plist"
           test -x "$app/BikeNav"
+          test -f "$app/Frameworks/BikeNavValhalla.framework/BikeNavValhalla"
+          test -s "$app/valhalla-default.json"
           staging="$(mktemp -d)"
           mkdir -p "$staging/Payload" dist
           ditto "$app" "$staging/Payload/BikeNav.app"
