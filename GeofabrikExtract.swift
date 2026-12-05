@@ -84,7 +84,9 @@ struct GeofabrikExtracts {
            Date().timeIntervalSince(modified) < 30 * 24 * 60 * 60 {
             return destination
         }
-        let (temporary, response) = try await URLSession.shared.download(from: extract.url)
+        let session = URLSession(configuration: .default, delegate: SecureRedirects(), delegateQueue: nil)
+        defer { session.finishTasksAndInvalidate() }
+        let (temporary, response) = try await session.download(from: extract.url)
         defer { try? files.removeItem(at: temporary) }
         guard (response as? HTTPURLResponse)?.statusCode == 200,
               let finalURL = response.url, Self.isSource(finalURL) else { throw URLError(.badServerResponse) }
@@ -104,6 +106,33 @@ struct GeofabrikExtracts {
             try files.moveItem(at: staging, to: destination)
         }
         return destination
+    }
+
+    // Geofabrik sometimes redirects a latest URL to a dated extract using HTTP.
+    // Keep those downloads on HTTPS without relaxing iOS App Transport Security.
+    static func secureRedirect(_ url: URL) -> URL? {
+        guard var parts = URLComponents(url: url, resolvingAgainstBaseURL: false),
+              parts.scheme == "https" || parts.scheme == "http",
+              parts.user == nil, parts.password == nil, parts.port == nil
+        else { return nil }
+        parts.scheme = "https"
+        guard let secured = parts.url, isSource(secured) else { return nil }
+        return secured
+    }
+
+    private final class SecureRedirects: NSObject, URLSessionTaskDelegate {
+        func urlSession(_ session: URLSession, task: URLSessionTask,
+                        willPerformHTTPRedirection response: HTTPURLResponse,
+                        newRequest request: URLRequest,
+                        completionHandler: @escaping @Sendable (URLRequest?) -> Void) {
+            guard let url = request.url, let secured = GeofabrikExtracts.secureRedirect(url) else {
+                completionHandler(nil)
+                return
+            }
+            var request = request
+            request.url = secured
+            completionHandler(request)
+        }
     }
 
     private static func isSource(_ url: URL) -> Bool {

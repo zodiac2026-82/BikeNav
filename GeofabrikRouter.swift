@@ -57,6 +57,7 @@ actor GeofabrikRouter {
     private let extracts = GeofabrikExtracts()
     private let nativeQueue = DispatchQueue(label: "com.bikenav.valhalla", qos: .utility)
     private let cacheLifetime: TimeInterval = 30 * 24 * 60 * 60
+    private var cleanedInterruptedBuilds = false
 
     private var cacheRoot: URL {
         URL.applicationSupportDirectory.appendingPathComponent("GeofabrikRouting-v1", isDirectory: true)
@@ -85,7 +86,19 @@ actor GeofabrikRouter {
         try files.createDirectory(at: graphs, withIntermediateDirectories: true)
         try files.createDirectory(at: sources, withIntermediateDirectories: true)
 
-        for directory in try files.contentsOfDirectory(at: graphs, includingPropertiesForKeys: nil, options: .skipsHiddenFiles) {
+        for source in try files.contentsOfDirectory(at: sources, includingPropertiesForKeys: [.contentModificationDateKey]) {
+            if let date = try? source.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate,
+               Date().timeIntervalSince(date) >= cacheLifetime {
+                try? files.removeItem(at: source)
+            }
+        }
+
+        var cachedGraph: URL?
+        for directory in try files.contentsOfDirectory(at: graphs, includingPropertiesForKeys: nil) {
+            if directory.lastPathComponent.hasPrefix(".") {
+                if !cleanedInterruptedBuilds { try? files.removeItem(at: directory) }
+                continue
+            }
             let metadata = directory.appendingPathComponent("graph.json")
             guard let data = try? Data(contentsOf: metadata),
                   let graph = try? JSONDecoder().decode(Graph.self, from: data),
@@ -93,20 +106,15 @@ actor GeofabrikRouter {
                 try? files.removeItem(at: directory)
                 continue
             }
-            if graph.window.contains(window) { return directory }
+            if cachedGraph == nil, graph.window.contains(window) { cachedGraph = directory }
         }
+        cleanedInterruptedBuilds = true
+        if let cachedGraph { return cachedGraph }
 
         await progress("Finding a Geofabrik extract…")
         let buildWindow = window.roundedOut(step: 0.05)
         let selections = try await extracts.extracts(covering: [buildWindow, window, core], indexDirectory: root)
         guard let extract = selections.compactMap({ $0 }).first else { throw RoutingError.noExtract }
-
-        for source in try files.contentsOfDirectory(at: sources, includingPropertiesForKeys: [.contentModificationDateKey]) {
-            if let date = try? source.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate,
-               Date().timeIntervalSince(date) >= cacheLifetime {
-                try? files.removeItem(at: source)
-            }
-        }
 
         await progress("Preparing \(extract.id.replacingOccurrences(of: "-", with: " ")) OSM data…")
         let source = try await extracts.download(extract, to: sources)

@@ -15,6 +15,10 @@ struct GeofabrikExtractTests {
         let ids = extracts.compactMap { $0?.id }
         precondition(ids == ["south-australia", "ile-de-france", "southcoast-admreg", "kanto", "liechtenstein"])
         precondition(extracts.allSatisfy { $0?.url.host == "download.geofabrik.de" })
+        let insecure = URL(string: "http://download.geofabrik.de/australia-oceania/australia/south-australia/south-australia-261204.osm.pbf")!
+        precondition(GeofabrikExtracts.secureRedirect(insecure)?.scheme == "https")
+        precondition(GeofabrikExtracts.secureRedirect(URL(string: "https://example.org/data.osm.pbf")!) == nil)
+        precondition(GeofabrikExtracts.secureRedirect(URL(string: "https://download.geofabrik.de/index-v1.json")!) == nil)
         print(ids)
     }
 }
