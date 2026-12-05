@@ -41,19 +41,23 @@ struct GeofabrikExtracts {
         }
     }
 
-    func extracts(covering windows: [Window], indexDirectory: URL) async throws -> [Extract?] {
+    func extracts(covering windows: [Window], indexDirectory: URL, record: (String) -> Void) async throws -> [Extract?] {
         let cached = indexDirectory.appendingPathComponent("geofabrik-index.json")
         if let modified = try? cached.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate,
            Date().timeIntervalSince(modified) < 24 * 60 * 60,
            let data = try? Data(contentsOf: cached),
            let selections = try? Self.extracts(covering: windows, in: data) {
+            record("index.cache.hit")
             return selections
         }
         let url = URL(string: "https://download.geofabrik.de/index-v1.json")!
+        record("index.download.start")
         let (data, response) = try await URLSession.shared.data(from: url)
+        record("index.download.end bytes=\(data.count)")
         guard (response as? HTTPURLResponse)?.statusCode == 200 else { throw URLError(.badServerResponse) }
         let selections = try Self.extracts(covering: windows, in: data)
         try data.write(to: cached, options: .atomic)
+        record("index.selection.end")
         return selections
     }
 
@@ -73,7 +77,7 @@ struct GeofabrikExtracts {
         }
     }
 
-    func download(_ extract: Extract, to directory: URL) async throws -> URL {
+    func download(_ extract: Extract, to directory: URL, record: (String) -> Void) async throws -> URL {
         guard Self.isSource(extract.url),
               extract.id.range(of: #"^[A-Za-z0-9_-]+$"#, options: .regularExpression) != nil
         else { throw URLError(.badURL) }
@@ -82,11 +86,16 @@ struct GeofabrikExtracts {
         let destination = directory.appendingPathComponent(extract.id + ".osm.pbf")
         if let modified = try? destination.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate,
            Date().timeIntervalSince(modified) < 30 * 24 * 60 * 60 {
+            let bytes = (try? destination.resourceValues(forKeys: [.fileSizeKey]))?.fileSize ?? 0
+            record("extract.cache.hit bytes=\(bytes)")
             return destination
         }
         let session = URLSession(configuration: .default, delegate: SecureRedirects(), delegateQueue: nil)
         defer { session.finishTasksAndInvalidate() }
+        record("extract.download.start")
         let (temporary, response) = try await session.download(from: extract.url)
+        let bytes = (try? temporary.resourceValues(forKeys: [.fileSizeKey]))?.fileSize ?? 0
+        record("extract.download.end bytes=\(bytes) status=\((response as? HTTPURLResponse)?.statusCode ?? 0)")
         defer { try? files.removeItem(at: temporary) }
         guard (response as? HTTPURLResponse)?.statusCode == 200,
               let finalURL = response.url, Self.isSource(finalURL) else { throw URLError(.badServerResponse) }
@@ -105,6 +114,7 @@ struct GeofabrikExtracts {
         } else {
             try files.moveItem(at: staging, to: destination)
         }
+        record("extract.save.end")
         return destination
     }
 

@@ -12,6 +12,8 @@ targets:
       - GeofabrikRouter.swift
       - BikeRoute.swift
       - RouteElevation.swift
+      - RoutingDiagnostics.swift
+      - NavigationMap.swift
       - OffRouteDetector.swift
       - path: Assets.xcassets
         buildPhase: resources

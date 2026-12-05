@@ -106,16 +106,21 @@ boost::property_tree::ptree configuration(const char *path, const char *director
 
 int bikenav_build_graph(const char *config_path, const char *source_path,
                         const char *directory, double south, double west,
-                        double north, double east, char **error) {
+                        double north, double east, BikeNavGraphStage stage,
+                        void *context, char **error) {
   try {
     const auto graph = std::filesystem::path(directory);
     std::filesystem::create_directories(graph);
     const auto local_extract = (graph / "corridor.osm.pbf").string();
+    if (stage) stage("crop.start", 0, context);
     crop_extract(source_path, local_extract, south, west, north, east);
+    if (stage) stage("crop.end", static_cast<long long>(std::filesystem::file_size(local_extract)), context);
+    if (stage) stage("valhalla.build.start", 0, context);
     auto config = configuration(config_path, directory);
     if (!valhalla::mjolnir::build_tile_set(config, {local_extract})) {
       throw std::runtime_error("Valhalla could not build the local cycling graph.");
     }
+    if (stage) stage("valhalla.build.end", 0, context);
     std::filesystem::remove(local_extract);
     return 1;
   } catch (const std::exception &failure) {

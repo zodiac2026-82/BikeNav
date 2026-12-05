@@ -72,7 +72,7 @@ final class LocationManager: NSObject,
 
     func setHeadingUpdates(_ enabled: Bool) {
         if enabled && CLLocationManager.headingAvailable() {
-            manager.headingFilter = 3
+            manager.headingFilter = 1
             updateHeadingOrientation()
             manager.startUpdatingHeading()
         } else {
@@ -214,6 +214,7 @@ struct ContentView: View {
     @State private var startText = ""
     @State private var customStart: MKMapItem?
     @State private var showingFavourites = false
+    @State private var showingRoutingLogs = false
     @AppStorage("favouriteDestinations") private var favouritesData = Data()
 
     private var favourites: [FavouriteDestination] {
@@ -241,9 +242,6 @@ struct ContentView: View {
     )
 
     @State private var camera: MapCameraPosition = .automatic
-    @State private var navigationHeading: CLLocationDirection?
-    @State private var presentedHeading: CLLocationDirection?
-    @State private var cameraLocation: CLLocation?
 
     @State private var destinationText = ""
     @State private var destination: MKMapItem?
@@ -258,7 +256,7 @@ struct ContentView: View {
     @AppStorage("avoidHighways") private var avoidHighways = false
     @State private var steps: [BikeRoute.Step] = []
     @State private var osmRouter = GeofabrikRouter()
-    @AppStorage("useAdelaidePilot") private var useOSMRouting = false
+    @AppStorage("useOSMRouting") private var useOSMRouting = false
     @State private var currentStep = 0
 
     @State private var navigating = false
@@ -298,9 +296,8 @@ struct ContentView: View {
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
                     .clipped()
 
-                if let route {
-                    RouteElevationView(polyline: route.polyline,
-                                       progress: navigating ? rideProgress?.fractionComplete ?? 0 : nil)
+                if !navigating, let route {
+                    RouteElevationView(polyline: route.polyline)
                         .id(route.id)
                 }
 
@@ -376,24 +373,14 @@ struct ContentView: View {
             guard let field else { return }
             updateSuggestions(for: field)
         }
-        .task(id: navigating && rotateNavigationMap) {
-            guard navigating, rotateNavigationMap else { return }
-            while !Task.isCancelled {
-                do {
-                    try await Task.sleep(for: .milliseconds(280))
-                } catch {
-                    return
-                }
-                if let location = gps.location {
-                    updateNavigationCamera(location)
-                }
-            }
+        .sheet(isPresented: $showingRoutingLogs) {
+            RoutingDiagnosticsView()
         }
         .onReceive(NotificationCenter.default.publisher(for: UIDevice.orientationDidChangeNotification)) { _ in
             if navigating { gps.updateHeadingOrientation() }
         }
         .onChange(of: navigating) { _, active in
-            gps.setHeadingUpdates(active && rotateNavigationMap)
+            gps.setHeadingUpdates(active)
             UIApplication.shared.isIdleTimerDisabled = active
         }
         .onDisappear {
@@ -406,7 +393,24 @@ struct ContentView: View {
 
     @ViewBuilder
     private var mapPanel: some View {
-        if !navigating, let route, let start = previewStartCoordinate, let destination {
+        if navigating {
+            NavigationMap(route: route?.polyline, destination: destination?.location.coordinate,
+                          location: gps.location, compass: gps.heading,
+                          followsHeading: rotateNavigationMap, reduceMotion: reduceMotion)
+                .overlay(alignment: .bottomTrailing) {
+                    Button {
+                        rotateNavigationMap.toggle()
+                    } label: {
+                        Image(systemName: rotateNavigationMap ? NavigationMap.arrow : "location.north")
+                            .font(.title2)
+                            .padding(14)
+                            .background(.regularMaterial, in: Circle())
+                            .shadow(radius: 3)
+                    }
+                    .accessibilityLabel(rotateNavigationMap ? "Switch to north up" : "Follow phone heading")
+                    .padding()
+                }
+        } else if let route, let start = previewStartCoordinate, let destination {
             RouteOverviewMap(polyline: route.polyline, start: start,
                              destination: destination.location.coordinate,
                              destinationName: destination.name ?? "Destination",
@@ -436,33 +440,22 @@ struct ContentView: View {
                         .stroke(.blue, lineWidth: 6)
                 }
             }
-            .mapStyle(.standard(elevation: navigating ? .realistic : .flat))
+            .mapStyle(.standard(elevation: .flat))
             .mapControls {
                 MapCompass()
                 MapScaleView()
             }
             .overlay(alignment: .bottomTrailing) {
                 Button {
-                    if navigating {
-                        rotateNavigationMap.toggle()
-                        gps.setHeadingUpdates(rotateNavigationMap)
-                        navigationHeading = nil
-                        if let location = gps.location {
-                            updateNavigationCamera(location, force: true)
-                        }
-                    } else {
-                        centerOnUser()
-                    }
+                    centerOnUser()
                 } label: {
-                    Image(systemName: navigating && !rotateNavigationMap ? "location.north" : "location.fill")
+                    Image(systemName: NavigationMap.arrow)
                         .font(.title2)
                         .padding(14)
                         .background(.regularMaterial, in: Circle())
                         .shadow(radius: 3)
                 }
-                .accessibilityLabel(navigating
-                    ? (rotateNavigationMap ? "Switch to north up" : "Follow phone heading")
-                    : "Centre on my location")
+                .accessibilityLabel("Centre on my location")
                 .padding()
             }
         }
@@ -487,6 +480,15 @@ struct ContentView: View {
                         .font(.subheadline.weight(.semibold))
                 }
                 .disabled(calculating)
+
+                Button {
+                    focusedAddress = nil
+                    showingRoutingLogs = true
+                } label: {
+                    Image(systemName: "doc.text.magnifyingglass")
+                        .font(.subheadline.weight(.semibold))
+                }
+                .accessibilityLabel("OSM diagnostics")
             }
 
             addressInput(.start, text: $startText)
@@ -1179,24 +1181,34 @@ struct ContentView: View {
         }
 
         if usingOSM {
-            if showingProgress { routeProgress = "Finding the download area..." }
-            let preview = try? await MKDirections(request: request).calculate()
-            try Task.checkCancellation()
-            let targetCoordinate = target.location.coordinate
-            let start = MKMapPoint(coordinate)
-            let end = MKMapPoint(targetCoordinate)
-            let endpoints = MKMapRect(x: min(start.x, end.x), y: min(start.y, end.y),
-                                      width: abs(start.x - end.x), height: abs(start.y - end.y))
-            let rectangle = preview?.routes.first?.polyline.boundingMapRect.union(endpoints) ?? endpoints
-            return try await osmRouter.routes(
-                from: RoutePoint(lat: coordinate.latitude, lon: coordinate.longitude),
-                to: RoutePoint(lat: targetCoordinate.latitude, lon: targetCoordinate.longitude),
-                around: rectangle,
-                preferQuieterRoads: avoidHighways
-            ) { message in
-                if showingProgress {
-                    await MainActor.run { routeProgress = message }
+            let trace = RoutingTrace(preview: showingProgress)
+            do {
+                if showingProgress { routeProgress = "Finding the download area..." }
+                trace.mark("apple.corridor.start")
+                let preview = try? await MKDirections(request: request).calculate()
+                trace.mark(preview == nil ? "apple.corridor.unavailable" : "apple.corridor.end")
+                try Task.checkCancellation()
+                let targetCoordinate = target.location.coordinate
+                let start = MKMapPoint(coordinate)
+                let end = MKMapPoint(targetCoordinate)
+                let endpoints = MKMapRect(x: min(start.x, end.x), y: min(start.y, end.y),
+                                          width: abs(start.x - end.x), height: abs(start.y - end.y))
+                let rectangle = preview?.routes.first?.polyline.boundingMapRect.union(endpoints) ?? endpoints
+                let routes = try await osmRouter.routes(
+                    from: RoutePoint(lat: coordinate.latitude, lon: coordinate.longitude),
+                    to: RoutePoint(lat: targetCoordinate.latitude, lon: targetCoordinate.longitude),
+                    around: rectangle,
+                    preferQuieterRoads: avoidHighways, trace: trace
+                ) { message in
+                    if showingProgress {
+                        await MainActor.run { routeProgress = message }
+                    }
                 }
+                trace.mark("finished routes=\(routes.count)")
+                return routes
+            } catch {
+                trace.finish(error)
+                throw error
             }
         }
 
@@ -1233,9 +1245,6 @@ struct ContentView: View {
         rideProgress = RideProgress(polyline: route.polyline)
         offRoute = OffRouteDetector()
         rerouteMessage = nil
-        navigationHeading = nil
-        presentedHeading = nil
-        cameraLocation = nil
         navigating = true
 
         updateNavigation(location)
@@ -1250,7 +1259,6 @@ struct ContentView: View {
 
         guard navigating else { return }
 
-        updateNavigationCamera(location)
         let distanceFromRoute = rideProgress?.update(with: MKMapPoint(location.coordinate))
 
         // Advance through the route instructions
@@ -1358,40 +1366,6 @@ struct ContentView: View {
         rerouteTask = nil
         rerouteMessage = nil
         offRoute = OffRouteDetector()
-    }
-
-
-    private func updateNavigationCamera(_ location: CLLocation, force: Bool = false) {
-        let course = location.course >= 0 && location.speed > 1 ? location.course : nil
-        let target = gps.heading ?? course ?? navigationHeading ?? 0
-        let heading: CLLocationDirection
-        if !rotateNavigationMap {
-            heading = 0
-        } else if let previous = navigationHeading, !force {
-            // Use the shortest turn across north and damp small compass swings.
-            let delta = headingDelta(from: previous, to: target)
-            let next = abs(delta) < 1 ? target : previous + delta * (abs(delta) >= 35 ? 0.45 : 0.25)
-            heading = (next + 360).truncatingRemainder(dividingBy: 360)
-        } else {
-            heading = target
-        }
-        if navigationHeading != heading { navigationHeading = heading }
-
-        let turned = presentedHeading.map { abs(headingDelta(from: $0, to: heading)) >= 3 } ?? true
-        let moved = cameraLocation.map { location.distance(from: $0) >= 5 } ?? true
-        guard force || turned || moved else { return }
-
-        let shouldAnimate = cameraLocation != nil && !reduceMotion
-        presentedHeading = heading
-        cameraLocation = location
-        withAnimation(shouldAnimate ? .easeOut(duration: 0.28) : nil) {
-            camera = .camera(MapCamera(centerCoordinate: location.coordinate,
-                                       distance: 650, heading: heading, pitch: 50))
-        }
-    }
-
-    private func headingDelta(from previous: CLLocationDirection, to target: CLLocationDirection) -> Double {
-        (target - previous + 540).truncatingRemainder(dividingBy: 360) - 180
     }
 
 

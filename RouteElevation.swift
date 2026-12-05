@@ -162,7 +162,6 @@ private actor TerrainTiles {
 
 struct RouteElevationView: View {
     let polyline: MKPolyline
-    let progress: Double?
     @State private var profile: ElevationProfile?
     @State private var unavailable = false
 
@@ -175,11 +174,9 @@ struct RouteElevationView: View {
                     Text("+\(profile.ascent) m ascent")
                         .font(.caption2.monospacedDigit())
                         .foregroundStyle(.secondary)
-                    if progress == nil {
-                        Link("Terrain credits",
-                             destination: URL(string: "https://github.com/tilezen/joerd/blob/master/docs/attribution.md")!)
-                            .font(.caption2)
-                    }
+                    Link("Terrain credits",
+                         destination: URL(string: "https://github.com/tilezen/joerd/blob/master/docs/attribution.md")!)
+                        .font(.caption2)
                 }
             }
 
@@ -235,13 +232,7 @@ struct RouteElevationView: View {
                 fill.closeSubpath()
                 context.fill(fill, with: .color(.blue.opacity(0.15)))
                 context.stroke(line, with: .color(.blue), style: StrokeStyle(lineWidth: 2, lineCap: .round, lineJoin: .round))
-                if let progress {
-                    let x = inset + (size.width - 2 * inset) * min(1, max(0, progress))
-                    var position = Path()
-                    position.move(to: CGPoint(x: x, y: 0))
-                    position.addLine(to: CGPoint(x: x, y: size.height))
-                    context.stroke(position, with: .color(.primary.opacity(0.65)), style: StrokeStyle(lineWidth: 1, dash: [2, 2]))
-                }
+
             }
 
             VStack(alignment: .trailing, spacing: 0) {
@@ -252,7 +243,7 @@ struct RouteElevationView: View {
             .font(.caption2.monospacedDigit())
             .foregroundStyle(.secondary)
         }
-        .frame(height: progress == nil ? 43 : 34)
+        .frame(height: 43)
         .accessibilityElement(children: .ignore)
         .accessibilityLabel("Route elevation chart")
         .accessibilityValue("Scale from \(profile.minimum) to \(profile.maximum) metres")

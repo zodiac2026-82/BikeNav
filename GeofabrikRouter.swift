@@ -64,17 +64,18 @@ actor GeofabrikRouter {
     }
 
     func routes(from start: RoutePoint, to end: RoutePoint, around rectangle: MKMapRect,
-                preferQuieterRoads: Bool, progress: (String) async -> Void) async throws -> [BikeRoute] {
+                preferQuieterRoads: Bool, trace: RoutingTrace, progress: (String) async -> Void) async throws -> [BikeRoute] {
         let window = Window(rectangle, buffer: 4000)
         let core = Window(rectangle, buffer: 0)
-        let graph = try await graphDirectory(covering: window, core: core, progress: progress)
+        let graph = try await graphDirectory(covering: window, core: core, trace: trace, progress: progress)
         try Task.checkCancellation()
         await progress("Finding OSM routes…")
-        return try await calculate(from: start, to: end, using: graph, preferQuieterRoads: preferQuieterRoads)
+        return try await calculate(from: start, to: end, using: graph, preferQuieterRoads: preferQuieterRoads, trace: trace)
     }
 
-    private func graphDirectory(covering window: Window, core: Window,
+    private func graphDirectory(covering window: Window, core: Window, trace: RoutingTrace,
                                 progress: (String) async -> Void) async throws -> URL {
+        trace.mark("graph.cache.check.start")
         let files = FileManager.default
         var root = cacheRoot
         var values = URLResourceValues()
@@ -109,15 +110,20 @@ actor GeofabrikRouter {
             if cachedGraph == nil, graph.window.contains(window) { cachedGraph = directory }
         }
         cleanedInterruptedBuilds = true
-        if let cachedGraph { return cachedGraph }
+        if let cachedGraph {
+            trace.mark("graph.cache.hit")
+            return cachedGraph
+        }
+        trace.mark("graph.cache.miss")
 
         await progress("Finding a Geofabrik extract…")
         let buildWindow = window.roundedOut(step: 0.05)
-        let selections = try await extracts.extracts(covering: [buildWindow, window, core], indexDirectory: root)
+        let selections = try await extracts.extracts(covering: [buildWindow, window, core], indexDirectory: root, record: trace.mark)
         guard let extract = selections.compactMap({ $0 }).first else { throw RoutingError.noExtract }
 
+        trace.mark("extract.selected region=\(extract.id)")
         await progress("Preparing \(extract.id.replacingOccurrences(of: "-", with: " ")) OSM data…")
-        let source = try await extracts.download(extract, to: sources)
+        let source = try await extracts.download(extract, to: sources, record: trace.mark)
         try Task.checkCancellation()
 
         await progress("Building the local cycling graph…")
@@ -127,18 +133,26 @@ actor GeofabrikRouter {
         let staging = graphs.appendingPathComponent("." + id, isDirectory: true)
         let destination = graphs.appendingPathComponent(id, isDirectory: true)
         defer { try? files.removeItem(at: staging) }
+        trace.mark("native.queue.start")
         try await runNative {
+            trace.mark("native.queue.ready")
             var error: UnsafeMutablePointer<CChar>?
             defer { bikenav_free_graph_string(error) }
             let success = bikenav_build_graph(config, source.path, staging.path,
                                               buildWindow.south, buildWindow.west,
-                                              buildWindow.north, buildWindow.east, &error)
+                                              buildWindow.north, buildWindow.east, { stage, bytes, context in
+                guard let stage, let context else { return }
+                let trace = Unmanaged<RoutingTrace>.fromOpaque(context).takeUnretainedValue()
+                let suffix = bytes > 0 ? " bytes=\(bytes)" : ""
+                trace.mark(String(cString: stage) + suffix)
+            }, Unmanaged.passUnretained(trace).toOpaque(), &error)
             guard success != 0 else { throw Self.nativeError(error) }
         }
 
         let metadata = try JSONEncoder().encode(Graph(window: buildWindow, builtAt: Date()))
         try metadata.write(to: staging.appendingPathComponent("graph.json"), options: .atomic)
         try files.moveItem(at: staging, to: destination)
+        trace.mark("graph.save.end")
         return destination
     }
 
@@ -163,7 +177,7 @@ actor GeofabrikRouter {
     }
 
     private func calculate(from start: RoutePoint, to end: RoutePoint, using graph: URL,
-                           preferQuieterRoads: Bool) async throws -> [BikeRoute] {
+                           preferQuieterRoads: Bool, trace: RoutingTrace) async throws -> [BikeRoute] {
         var request: [String: Any] = [
             "locations": [["lat": start.lat, "lon": start.lon], ["lat": end.lat, "lon": end.lon]],
             "costing": "bicycle",
@@ -175,6 +189,7 @@ actor GeofabrikRouter {
         }
         let payload = String(decoding: try JSONSerialization.data(withJSONObject: request), as: UTF8.self)
         let config = try configPath()
+        trace.mark("route.start")
         let reply: String = try await runNative {
             var error: UnsafeMutablePointer<CChar>?
             defer { bikenav_free_graph_string(error) }
@@ -184,6 +199,7 @@ actor GeofabrikRouter {
             defer { bikenav_free_graph_string(result) }
             return String(cString: result)
         }
+        trace.mark("route.native.end")
         try Task.checkCancellation()
 
         let decoder = JSONDecoder()
