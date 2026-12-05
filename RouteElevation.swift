@@ -160,13 +160,36 @@ private actor TerrainTiles {
     }
 }
 
+struct RouteTerrain {
+    let ascent: Int
+    let steepest: Double?
+}
+
 struct RouteElevationView: View {
     let polyline: MKPolyline
+    let routeDistance: Double
     @State private var profile: ElevationProfile?
     @State private var unavailable = false
 
-    static func estimatedAscent(for polyline: MKPolyline) async throws -> Int {
-        try await profile(for: polyline).ascent
+    static func terrain(for route: BikeRoute) async throws -> RouteTerrain {
+        let profile = try await profile(for: route.polyline)
+        return terrain(profile, distance: route.distance)
+    }
+
+    private static func terrain(_ profile: ElevationProfile, distance routeDistance: Double) -> RouteTerrain {
+        let spacing = routeDistance / Double(max(1, profile.heights.count - 1))
+        let span = Int(ceil(100 / max(1, spacing)))
+        let distance = Double(span) * spacing
+        let steepest: Double?
+        // Use at least 100 m to avoid exaggerating single noisy terrain samples.
+        if span < profile.heights.count, distance >= 100, spacing <= 125 {
+            let heights = profile.heights
+            steepest = zip(heights, heights.dropFirst(span))
+                .map { max(0, ($1 - $0) / distance * 100) }.max()
+        } else {
+            steepest = nil
+        }
+        return RouteTerrain(ascent: profile.ascent, steepest: steepest)
     }
 
     private static func profile(for polyline: MKPolyline) async throws -> ElevationProfile {
@@ -183,6 +206,11 @@ struct RouteElevationView: View {
                     Text("+\(profile.ascent) m ascent")
                         .font(.caption2.monospacedDigit())
                         .foregroundStyle(.secondary)
+                    if let grade = Self.terrain(profile, distance: routeDistance).steepest {
+                        Text("\(grade.formatted(.number.precision(.fractionLength(1))))% max climb")
+                            .font(.caption2.monospacedDigit())
+                            .foregroundStyle(.secondary)
+                    }
                     Link("Terrain credits",
                          destination: URL(string: "https://github.com/tilezen/joerd/blob/master/docs/attribution.md")!)
                         .font(.caption2)

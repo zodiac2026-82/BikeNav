@@ -226,6 +226,23 @@ struct ContentView: View {
     @State private var customStart: MKMapItem?
     @State private var showingFavourites = false
     @State private var showingRoutingLogs = false
+    @State private var showingSavedRoutes = false
+    @State private var showingWaypoints = false
+    @State private var showingRideOptions = false
+    @State private var namingRoute = false
+    @State private var routeName = ""
+    @State private var savedRoutes = SavedRideRoute.load()
+    @State private var waypoints: [RideWaypoint] = []
+    @State private var routeWaypointPlan: [RideWaypoint] = []
+    @State private var waypointsBeforeEditing: [RideWaypoint] = []
+    @State private var openedSavedRoute = false
+    @State private var pinnedDestination: RideWaypoint?
+    @State private var remainingWaypoints: [RideWaypoint] = []
+    @State private var waypointLegIndex = 0
+    @AppStorage("preferredOSMProfile") private var preferredOSMProfile: OSMRouteProfile = .balanced
+    @AppStorage("preferGentlerClimbs") private var preferGentlerClimbs = false
+    @AppStorage("eBikeMode") private var eBikeMode = false
+    @AppStorage("eBikeCruisingSpeed") private var eBikeCruisingSpeed = 23
     @AppStorage("favouriteDestinations") private var favouritesData = Data()
 
     private var favourites: [FavouriteDestination] {
@@ -263,7 +280,8 @@ struct ContentView: View {
     @State private var routeOptions: [BikeRoute] = []
     @State private var selectedRouteIndex = 0
     @State private var showingRouteDetails = false
-    @State private var routeAscents: [UUID: Int] = [:]
+    @State private var routeTerrain: [UUID: RouteTerrain] = [:]
+    @State private var routeSurfaces: [UUID: RouteSurface] = [:]
     @State private var routeThumbnailMap: (routeID: UUID, snapshot: MKMapSnapshotter.Snapshot)?
     @AppStorage("avoidHighways") private var avoidHighways = false
     @State private var steps: [BikeRoute.Step] = []
@@ -296,7 +314,38 @@ struct ContentView: View {
     // MARK: - Main Interface
 
     var body: some View {
+        mainContent
+        .sheet(isPresented: $showingSavedRoutes) {
+            RouteLibraryView(routes: savedRoutes, open: openSavedRoute,
+                             add: addSavedRoute, remove: removeSavedRoutes)
+        }
+        .sheet(isPresented: $showingWaypoints, onDismiss: {
+            if waypoints != waypointsBeforeEditing, route != nil {
+                openedSavedRoute = false
+                refreshPreview()
+            }
+        }) {
+            WaypointPlanner(centre: previewStartCoordinate ?? searchCentre, waypoints: $waypoints) { pin in
+                clearRoute()
+                pinnedDestination = pin
+                destinationText = pin.name
+            }
+        }
+        .sheet(isPresented: $showingRideOptions) {
+            RideOptionsView(profile: $preferredOSMProfile, preferGentlerClimbs: $preferGentlerClimbs,
+                            eBike: $eBikeMode, cruisingSpeed: $eBikeCruisingSpeed, useOSM: useOSMRouting)
+        }
+        .onChange(of: showingRideOptions) { wasShowing, isShowing in
+            if wasShowing && !isShowing { refreshPreview() }
+        }
+        .alert("Save route", isPresented: $namingRoute) {
+            TextField("Route name", text: $routeName)
+            Button("Save") { saveCurrentRoute() }
+            Button("Cancel", role: .cancel) {}
+        }
+    }
 
+    private var mainContent: some View {
         VStack(spacing: 0) {
 
             // Top panel
@@ -315,7 +364,7 @@ struct ContentView: View {
                     .clipped()
 
                 if !navigating, let route {
-                    RouteElevationView(polyline: route.polyline)
+                    RouteElevationView(polyline: route.polyline, routeDistance: route.distance)
                         .id(route.id)
                 }
 
@@ -445,7 +494,7 @@ struct ContentView: View {
         } else if let route, let start = previewStartCoordinate, let destination {
             RouteOverviewMap(polyline: route.polyline, start: start,
                              destination: destination.location.coordinate,
-                             destinationName: destination.name ?? "Destination",
+                             destinationName: destination.name ?? "Destination", waypoints: routeWaypointPlan,
                              fitRequest: previewFitRequest)
                 .overlay(alignment: .topTrailing) {
                     Button {
@@ -513,6 +562,23 @@ struct ContentView: View {
                 }
                 .disabled(calculating)
 
+                Menu {
+                    Button("Saved routes", systemImage: "folder") {
+                        focusedAddress = nil
+                        showingSavedRoutes = true
+                    }
+                    Button("Waypoints", systemImage: "mappin.and.ellipse") { editWaypoints() }
+                    Button("Ride preferences", systemImage: "slider.horizontal.3") {
+                        focusedAddress = nil
+                        showingRideOptions = true
+                    }
+                } label: {
+                    Image(systemName: "ellipsis.circle")
+                        .font(.subheadline.weight(.semibold))
+                        .accessibilityLabel("Route planning options")
+                }
+                .disabled(calculating)
+
                 Button {
                     focusedAddress = nil
                     showingRoutingLogs = true
@@ -537,6 +603,7 @@ struct ContentView: View {
                 }
                 .disabled(calculating)
                 osmDownloadStatus
+                plannerSummary
             }
 
             ViewThatFits(in: .horizontal) {
@@ -563,8 +630,27 @@ struct ContentView: View {
     @ViewBuilder
     private var routePlanningActions: some View {
         previewRouteButton
-        if focusedAddress == nil && !routeOptions.isEmpty {
+        if focusedAddress == nil && !calculating && !routeOptions.isEmpty {
             routeDetailsButton
+        }
+    }
+
+    @ViewBuilder
+    private var plannerSummary: some View {
+        if !waypoints.isEmpty || eBikeMode || preferGentlerClimbs {
+            HStack(spacing: 10) {
+                if !waypoints.isEmpty {
+                    Button {
+                        editWaypoints()
+                    } label: {
+                        Label(waypoints.count == 1 ? "1 waypoint" : "\(waypoints.count) waypoints", systemImage: "mappin")
+                    }
+                }
+                if eBikeMode { Text("E-bike") }
+                if preferGentlerClimbs { Text("Gentler climbs") }
+            }
+            .font(.caption)
+            .disabled(calculating)
         }
     }
 
@@ -593,7 +679,17 @@ struct ContentView: View {
         compactToggle("OSM routing", isOn: Binding(get: { useOSMRouting }, set: { prefersOSMRouting = $0 }))
             .disabled(!osmPreparation.isReady)
             .accessibilityHint(osmPreparation.isReady ? "Uses downloaded Geofabrik data" : "Available after the regional download")
-        compactToggle(useOSMRouting ? "Prefer quieter roads" : "Avoid highways", isOn: $avoidHighways)
+        if useOSMRouting {
+            Button {
+                showingRideOptions = true
+            } label: {
+                Label(preferredOSMProfile.rawValue, systemImage: "slider.horizontal.3")
+                    .font(.subheadline)
+                    .fixedSize()
+            }
+        } else {
+            compactToggle("Avoid highways", isOn: $avoidHighways)
+        }
     }
 
     @ViewBuilder
@@ -672,6 +768,7 @@ struct ContentView: View {
                     .onChange(of: text.wrappedValue) { _, _ in
                         if focusedAddress == field {
                             if field == .start { customStart = nil }
+                            if field == .destination { pinnedDestination = nil }
                             clearRoute()
                             updateSuggestions(for: field)
                         }
@@ -689,6 +786,7 @@ struct ContentView: View {
                 Button {
                     text.wrappedValue = ""
                     if field == .start { customStart = nil }
+                    if field == .destination { pinnedDestination = nil }
                     clearRoute()
                 } label: {
                     Image(systemName: "xmark.circle.fill").foregroundStyle(.secondary)
@@ -819,6 +917,7 @@ struct ContentView: View {
                 ForEach(favourites) { favourite in
                     Button {
                         showingFavourites = false
+                        pinnedDestination = nil
                         destinationText = favourite.address
                         Task { await calculateRoute(resolvedDestination: favourite.mapItem) }
                     } label: {
@@ -878,6 +977,16 @@ struct ContentView: View {
                     .font(.subheadline.weight(.semibold))
                     .lineLimit(2)
                 Spacer()
+                Button {
+                    routeName = destination?.name ?? "Bike ride"
+                    namingRoute = true
+                } label: {
+                    Image(systemName: "bookmark")
+                        .font(.title3)
+                        .frame(width: 38, height: 38)
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("Save route")
                 if let destination {
                     let saved = favourites.contains { $0.matches(destination) }
                     Button {
@@ -912,6 +1021,10 @@ struct ContentView: View {
             }
 
             routeEstimate(route)
+            if route.fixedTrack {
+                Text("GPX track · Follow the saved line")
+                    .font(.caption).foregroundStyle(.secondary)
+            }
 
             if route.hasHighways == true {
                 Label("Includes highways", systemImage: "exclamationmark.triangle")
@@ -962,7 +1075,7 @@ struct ContentView: View {
         let primary = options.first
         let shortest = options.map { Int(($0.distance / 100).rounded()) }
         let quickest = options.map { routeMinutes($0) }
-        let ascentValues = options.compactMap { routeAscents[$0.id] }
+        let ascentValues = options.compactMap { routeTerrain[$0.id].map { roundedAscent($0.ascent) } }
         let lowestAscent = ascentValues.count == options.count ? distinctMinimum(ascentValues) : nil
         let shortestDistance = distinctMinimum(shortest)
         let quickestTime = distinctMinimum(quickest)
@@ -985,7 +1098,9 @@ struct ContentView: View {
                         } label: {
                             HStack(spacing: 12) {
                                 VStack(alignment: .leading, spacing: 5) {
-                                    Text(index == 0 ? "Primary route" : "Alternative \(index)")
+                                    Text(option.profiles.isEmpty
+                                         ? (index == 0 ? "Primary route" : "Alternative \(index)")
+                                         : option.profiles.map(\.rawValue).joined(separator: " / "))
                                         .font(.headline)
 
                                     if !option.name.isEmpty {
@@ -993,9 +1108,19 @@ struct ContentView: View {
                                             .lineLimit(2)
                                     }
 
-                                    let ascent = routeAscents[option.id]
+                                    let terrain = routeTerrain[option.id]
+                                    let ascent = terrain.map { roundedAscent($0.ascent) }
                                     Text(routeMetrics(option, ascent: ascent))
                                         .monospacedDigit()
+                                    if let grade = terrain?.steepest {
+                                        Text("Steepest climb \(grade.formatted(.number.precision(.fractionLength(1))))%")
+                                            .font(.caption)
+                                    }
+                                    if let surface = routeSurfaces[option.id] ?? option.surface {
+                                        Text(surfaceSummary(surface))
+                                            .font(.caption)
+                                            .foregroundStyle(.secondary)
+                                    }
 
                                     let strengths = [
                                         quickest[index] == quickestTime ? "Fastest estimate" : nil,
@@ -1037,23 +1162,15 @@ struct ContentView: View {
                         .accessibilityAddTraits(isSelected ? .isSelected : [])
                     }
                 } footer: {
-                    if options.count > 1 {
-                        Text(primary?.usesOpenStreetMap == true
-                             ? "Valhalla finds each option using the same cycling preferences. Climb figures are terrain estimates."
-                             : "Apple Maps provides these route options. Climb figures are terrain estimates.")
+                    if primary?.usesOpenStreetMap == true, options.count > 1 || (primary?.profiles.count ?? 0) > 1 {
+                        Text("Direct gives roads more weight. Balanced blends road and path preferences. Quieter favours lower-stress roads and paths. Shared labels mean the profiles found the same route. Surface and climb figures are estimates.")
+                    } else if options.count > 1 {
+                        Text("Apple Maps provides these route options. Climb figures are terrain estimates.")
                     }
                 }
             }
             .task(id: options.map(\.id)) {
-                let current = Set(options.map(\.id))
-                routeAscents = routeAscents.filter { current.contains($0.key) }
-                for option in options where routeAscents[option.id] == nil {
-                    guard !Task.isCancelled else { return }
-                    if let metres = try? await RouteElevationView.estimatedAscent(for: option.polyline),
-                       !Task.isCancelled {
-                        routeAscents[option.id] = Int((Double(metres) / 10).rounded()) * 10
-                    }
-                }
+                await loadComparison(for: options)
             }
             .task(id: thumbnailRouteID) {
                 guard let thumbnailRouteID, routeThumbnailMap?.routeID != thumbnailRouteID else { return }
@@ -1074,6 +1191,84 @@ struct ContentView: View {
         }
     }
 
+
+    private func loadComparison(for options: [BikeRoute]) async {
+        let current = Set(options.map(\.id))
+        routeTerrain = routeTerrain.filter { current.contains($0.key) }
+        routeSurfaces = routeSurfaces.filter { current.contains($0.key) }
+        for option in options {
+            guard !Task.isCancelled else { return }
+            if routeTerrain[option.id] == nil,
+               let terrain = try? await RouteElevationView.terrain(for: option), !Task.isCancelled {
+                routeTerrain[option.id] = terrain
+            }
+            if option.usesOpenStreetMap, routeSurfaces[option.id] == nil,
+               let surface = try? await osmRouter.surface(for: option), !Task.isCancelled {
+                routeSurfaces[option.id] = surface
+            }
+        }
+    }
+
+    private func roundedAscent(_ metres: Int) -> Int {
+        Int((Double(metres) / 10).rounded()) * 10
+    }
+
+    private func surfaceSummary(_ surface: RouteSurface) -> String {
+        [
+            (surface.cyclePaths, "cycle paths"), (surface.roadsWithBikeLanes, "bike lanes"),
+            (surface.paved, "paved"), (surface.unpaved, "unpaved"), (surface.unknown, "unknown surface")
+        ].filter { $0.0 >= 1 }.map { "\(formatDistance($0.0)) \($0.1)" }.joined(separator: " · ")
+    }
+
+    private func saveCurrentRoute() {
+        let title = routeName.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let route, let destination, !title.isEmpty else { return }
+        let record = SavedRideRoute(name: title, points: route.points,
+                                    cues: route.steps.map { .init(instructions: $0.instructions, end: RoutePoint($0.end)) },
+                                    distance: route.distance, expectedTime: route.expectedTravelTime,
+                                    destination: RideWaypoint(name: destination.name ?? title,
+                                                              point: RoutePoint(destination.location.coordinate)),
+                                    waypoints: routeWaypointPlan, legEnds: route.legEnds,
+                                    usesOpenStreetMap: route.usesOpenStreetMap, profiles: route.profiles,
+                                    surface: routeSurfaces[route.id] ?? route.surface, fixedTrack: route.fixedTrack)
+        do { try addSavedRoute(record) } catch { errorMessage = error.localizedDescription }
+    }
+
+    private func addSavedRoute(_ record: SavedRideRoute) throws {
+        let updated = [record] + savedRoutes
+        try SavedRideRoute.save(updated)
+        savedRoutes = updated
+    }
+
+    private func removeSavedRoutes(_ offsets: IndexSet) throws {
+        var updated = savedRoutes
+        updated.remove(atOffsets: offsets)
+        try SavedRideRoute.save(updated)
+        savedRoutes = updated
+    }
+
+    private func openSavedRoute(_ record: SavedRideRoute) {
+        guard let start = record.points.first else { return }
+        clearRoute()
+        openedSavedRoute = true
+        waypoints = record.waypoints
+        routeWaypointPlan = record.waypoints
+        pinnedDestination = record.destination
+        destination = record.destination.mapItem
+        destinationText = record.destination.name
+        startText = "Saved starting point"
+        customStart = start.mapItem
+        previewStartCoordinate = start.coordinate
+        let restored = record.bikeRoute
+        routeOptions = [restored]
+        selectRoute(restored)
+    }
+
+    private func editWaypoints() {
+        focusedAddress = nil
+        waypointsBeforeEditing = waypoints
+        showingWaypoints = true
+    }
 
     private func routeMinutes(_ route: BikeRoute) -> Int {
         max(1, Int((route.expectedTravelTime / 60).rounded()))
@@ -1245,7 +1440,7 @@ struct ContentView: View {
     // MARK: - Calculate Bicycle Route
 
     private func refreshPreview() {
-        guard !navigating, !calculating, route != nil, let destination else { return }
+        guard !navigating, !calculating, !openedSavedRoute, route != nil, let destination else { return }
         Task {
             await calculateRoute(resolvedDestination: destination)
         }
@@ -1263,7 +1458,10 @@ struct ContentView: View {
         routeProgress = "Calculating..."
         focusedAddress = nil
         autocomplete.clear()
-        if let completion { destinationText = addressText(for: completion) }
+        if let completion {
+            pinnedDestination = nil
+            destinationText = addressText(for: completion)
+        }
         clearRoute()
         defer { calculating = false }
 
@@ -1285,6 +1483,8 @@ struct ContentView: View {
         do {
             if let resolvedDestination {
                 target = resolvedDestination
+            } else if let pinnedDestination {
+                target = pinnedDestination.mapItem
             } else {
                 target = try await searchAddress(query, completion: completion, near: startCoordinate)
             }
@@ -1297,13 +1497,15 @@ struct ContentView: View {
             destination = target
 
             routeOptions = try await cyclingRoutes(
-                from: startCoordinate, to: target, usingOSM: useOSMRouting, showingProgress: true
+                from: startCoordinate, to: target, via: waypoints, usingOSM: useOSMRouting, showingProgress: true
             )
             guard !routeOptions.isEmpty else {
                 errorMessage = "No cycling route available."
                 return
             }
             previewStartCoordinate = startCoordinate
+            routeWaypointPlan = waypoints
+            routeOptions = await preferGentlerOptions(routeOptions)
             selectedRouteIndex = preferredRouteIndex(in: routeOptions)
             selectRoute(routeOptions[selectedRouteIndex])
 
@@ -1316,56 +1518,121 @@ struct ContentView: View {
 
 
     private func cyclingRoutes(
-        from coordinate: CLLocationCoordinate2D, to target: MKMapItem,
-        usingOSM: Bool, showingProgress: Bool = false
+        from coordinate: CLLocationCoordinate2D, to target: MKMapItem, via waypoints: [RideWaypoint],
+        usingOSM: Bool, showingProgress: Bool = false, selectedProfile: OSMRouteProfile? = nil
     ) async throws -> [BikeRoute] {
-        let request = MKDirections.Request()
-        request.source = MKMapItem(placemark: MKPlacemark(coordinate: coordinate))
-        request.destination = target
-        request.transportType = .cycling
-        request.requestsAlternateRoutes = !usingOSM
-        if avoidHighways && !usingOSM {
-            request.highwayPreference = .avoid
-        }
+        let stops = waypoints.map(\.mapItem) + [target]
+        let origin = RoutePoint(coordinate)
+        let speed = eBikeMode ? Double(eBikeCruisingSpeed) : nil
 
         if usingOSM {
             let trace = RoutingTrace(preview: showingProgress)
             do {
-                if showingProgress { routeProgress = "Finding the download area..." }
+                if showingProgress { routeProgress = "Finding the download area…" }
                 trace.mark("apple.corridor.start")
-                let preview = try? await MKDirections(request: request).calculate()
-                trace.mark(preview == nil ? "apple.corridor.unavailable" : "apple.corridor.end")
+                var area = MKMapRect.null
+                let locations = [origin] + stops.map { RoutePoint($0.location.coordinate) }
+                for location in locations {
+                    let point = MKMapPoint(location.coordinate)
+                    area = area.union(MKMapRect(x: point.x, y: point.y, width: 1, height: 1))
+                }
+                // Use Apple’s path for each leg when available, with all endpoints included.
+                var appleSource = origin.mapItem
+                var foundAppleLeg = false
+                for stop in stops {
+                    try Task.checkCancellation()
+                    if let response = try? await appleDirections(from: appleSource, to: stop, alternatives: false,
+                                                                  honourHighwayPreference: false),
+                       let preview = response.routes.first {
+                        area = area.union(preview.polyline.boundingMapRect)
+                        foundAppleLeg = true
+                    }
+                    appleSource = stop
+                }
+                trace.mark(foundAppleLeg ? "apple.corridor.end" : "apple.corridor.end endpoints")
                 try Task.checkCancellation()
-                let targetCoordinate = target.location.coordinate
-                let start = MKMapPoint(coordinate)
-                let end = MKMapPoint(targetCoordinate)
-                let endpoints = MKMapRect(x: min(start.x, end.x), y: min(start.y, end.y),
-                                          width: abs(start.x - end.x), height: abs(start.y - end.y))
-                let rectangle = preview?.routes.first?.polyline.boundingMapRect.union(endpoints) ?? endpoints
-                let routes = try await osmRouter.routes(
-                    from: RoutePoint(lat: coordinate.latitude, lon: coordinate.longitude),
-                    to: RoutePoint(lat: targetCoordinate.latitude, lon: targetCoordinate.longitude),
-                    around: rectangle,
-                    preferQuieterRoads: avoidHighways, trace: trace
-                ) { message in
+                let profiles = selectedProfile.map { [$0] }
+                    ?? ([preferredOSMProfile] + OSMRouteProfile.allCases.filter { $0 != preferredOSMProfile })
+                let options = try await osmRouter.routes(locations: locations, waypointNames: waypoints.map(\.name),
+                                                        around: area, profiles: profiles, speed: speed, trace: trace) { message in
                     if showingProgress {
                         await MainActor.run { routeProgress = message }
                     }
                 }
-                trace.mark("finished routes=\(routes.count)")
-                return routes
+                trace.mark("finished routes=\(options.count)")
+                return options
             } catch {
                 trace.finish(error)
                 throw error
             }
         }
 
-        let response = try await MKDirections(request: request).calculate()
-        return response.routes.map(BikeRoute.init(apple:))
+        if waypoints.isEmpty {
+            let reply = try await appleDirections(from: origin.mapItem, to: target, alternatives: showingProgress)
+            return reply.routes.map { route in
+                let option = BikeRoute(apple: route)
+                guard let speed else { return option }
+                return BikeRoute(distance: option.distance, expectedTravelTime: option.distance / (speed / 3.6),
+                                 points: option.points, steps: option.steps, name: option.name,
+                                 usesOpenStreetMap: false, hasHighways: option.hasHighways,
+                                 advisoryNotices: option.advisoryNotices)
+            }
+        }
+
+        var source = origin.mapItem
+        var parts: [BikeRoute] = []
+        for (index, stop) in stops.enumerated() {
+            let reply = try await appleDirections(from: source, to: stop, alternatives: false)
+            guard let first = reply.routes.first else { return [] }
+            let waypoint = waypoints.indices.contains(index) ? waypoints[index].name : nil
+            parts.append(BikeRoute(apple: first, intermediateWaypoint: waypoint))
+            source = stop
+        }
+        let distance = parts.map(\.distance).reduce(0, +)
+        let time = speed.map { distance / ($0 / 3.6) } ?? parts.map(\.expectedTravelTime).reduce(0, +)
+        let route = BikeRoute(distance: distance, expectedTravelTime: time,
+                              points: parts.flatMap(\.points), steps: parts.flatMap(\.steps),
+                              usesOpenStreetMap: false, legEnds: parts.compactMap { $0.points.last },
+                              hasHighways: parts.contains { $0.hasHighways == true },
+                              advisoryNotices: parts.flatMap(\.advisoryNotices))
+        return [route]
+    }
+
+    private func appleDirections(from source: MKMapItem, to target: MKMapItem, alternatives: Bool,
+                                 honourHighwayPreference: Bool = true) async throws -> MKDirections.Response {
+        let request = MKDirections.Request()
+        request.source = source
+        request.destination = target
+        request.transportType = .cycling
+        request.requestsAlternateRoutes = alternatives
+        if avoidHighways && honourHighwayPreference { request.highwayPreference = .avoid }
+        return try await MKDirections(request: request).calculate()
+    }
+
+    private func preferGentlerOptions(_ options: [BikeRoute]) async -> [BikeRoute] {
+        guard preferGentlerClimbs, options.count > 1 else { return options }
+        routeProgress = "Comparing climbs…"
+        for option in options {
+            if let terrain = try? await RouteElevationView.terrain(for: option) {
+                routeTerrain[option.id] = terrain
+            }
+        }
+        guard options.allSatisfy({ routeTerrain[$0.id] != nil }) else { return options }
+        let compareGrades = options.allSatisfy { routeTerrain[$0.id]?.steepest != nil }
+        return options.sorted { first, second in
+            guard let a = routeTerrain[first.id], let b = routeTerrain[second.id] else { return false }
+            if compareGrades, let firstGrade = a.steepest, let secondGrade = b.steepest,
+               (firstGrade * 10).rounded() != (secondGrade * 10).rounded() {
+                return firstGrade < secondGrade
+            }
+            if a.ascent != b.ascent { return a.ascent < b.ascent }
+            return first.expectedTravelTime < second.expectedTravelTime
+        }
     }
 
     private func preferredRouteIndex(in options: [BikeRoute]) -> Int {
-        avoidHighways ? options.firstIndex { $0.hasHighways == false } ?? 0 : 0
+        if preferGentlerClimbs || options.first?.usesOpenStreetMap == true { return 0 }
+        return avoidHighways ? options.firstIndex { $0.hasHighways == false } ?? 0 : 0
     }
 
     private func selectRoute(_ selected: BikeRoute) {
@@ -1391,6 +1658,8 @@ struct ContentView: View {
         currentStep = 0
         arrived = false
         rideProgress = RideProgress(polyline: route.polyline)
+        remainingWaypoints = routeWaypointPlan
+        waypointLegIndex = 0
         offRoute = OffRouteDetector()
         rerouteMessage = nil
         turnCue = TurnCueProgress()
@@ -1410,6 +1679,7 @@ struct ContentView: View {
         guard navigating else { return }
 
         let distanceFromRoute = rideProgress?.update(with: MKMapPoint(location.coordinate))
+        visitWaypointIfNeeded(from: location, distanceFromRoute: distanceFromRoute)
 
         // Advance through the route instructions
         // when approaching the end of each step
@@ -1452,7 +1722,8 @@ struct ContentView: View {
 
             let distance = location.distance(from: endLocation)
 
-            if distance < 30 &&
+            if distance < 30 && remainingWaypoints.isEmpty &&
+                (!route.fixedTrack || (rideProgress?.fractionComplete ?? 0) >= 0.9) &&
                 (steps.isEmpty ||
                  currentStep == steps.count - 1) {
 
@@ -1469,7 +1740,8 @@ struct ContentView: View {
               abs(Date().timeIntervalSince(location.timestamp)) <= 15,
               (0...35).contains(location.horizontalAccuracy) else { return }
         if let distanceFromRoute, distanceFromRoute > 45 {
-            guidance.publish(instruction: rerouteMessage ?? "Return to the route",
+            guidance.publish(instruction: route?.fixedTrack == true ? "Return to the saved track" :
+                                 (rerouteMessage ?? "Return to the route"),
                              distance: nil, symbol: "exclamationmark.triangle")
         } else {
             updateGuidance()
@@ -1495,8 +1767,20 @@ struct ContentView: View {
         }
     }
 
+    private func visitWaypointIfNeeded(from location: CLLocation, distanceFromRoute: Double?) {
+        guard let next = remainingWaypoints.first, let route,
+              let distanceFromRoute, distanceFromRoute <= 45,
+              (0...35).contains(location.horizontalAccuracy) else { return }
+        let point = route.legEnds.indices.contains(waypointLegIndex) ? route.legEnds[waypointLegIndex] : next.point
+        let waypoint = CLLocation(latitude: point.lat, longitude: point.lon)
+        if location.distance(from: waypoint) <= 40 {
+            remainingWaypoints.removeFirst()
+            waypointLegIndex += 1
+        }
+    }
+
     private func checkForReroute(from location: CLLocation, distance: Double) {
-        guard rerouteTask == nil, let destination, let route else { return }
+        guard rerouteTask == nil, let destination, let route, !route.fixedTrack else { return }
         let now = Date()
         guard abs(now.timeIntervalSince(location.timestamp)) <= 15 else { return }
         let needsReroute = offRoute.observe(distance: distance, accuracy: location.horizontalAccuracy, at: location.timestamp)
@@ -1507,14 +1791,16 @@ struct ContentView: View {
 
         rerouteMessage = nil
         guidance.publish(instruction: "Recalculating route…", distance: nil, symbol: "arrow.clockwise")
+        let pendingWaypoints = remainingWaypoints
         rerouteTask = Task {
             defer {
                 if !Task.isCancelled { rerouteTask = nil }
             }
             do {
-                let options = try await cyclingRoutes(from: location.coordinate, to: destination,
-                                                      usingOSM: route.usesOpenStreetMap)
-                guard !Task.isCancelled, navigating else { return }
+                let options = try await cyclingRoutes(from: location.coordinate, to: destination, via: pendingWaypoints,
+                                                      usingOSM: route.usesOpenStreetMap,
+                                                      selectedProfile: route.profiles.first)
+                guard !Task.isCancelled, navigating, remainingWaypoints == pendingWaypoints else { return }
                 let index = preferredRouteIndex(in: options)
                 guard options.indices.contains(index) else {
                     rerouteMessage = "Couldn’t find a new route. Retrying if you remain off route."
@@ -1525,6 +1811,7 @@ struct ContentView: View {
 
                 let replacement = options[index]
                 self.route = replacement
+                routeWaypointPlan = pendingWaypoints
                 previewStartCoordinate = location.coordinate
                 routeOptions = options
                 selectedRouteIndex = index
@@ -1532,6 +1819,7 @@ struct ContentView: View {
                 currentStep = 0
                 distanceToStep = 0
                 rideProgress = RideProgress(polyline: replacement.polyline)
+                waypointLegIndex = 0
                 turnCue = TurnCueProgress()
                 guidance.speak("New route. \(currentInstruction)")
                 guidance.publish(instruction: currentInstruction, distance: nil)
@@ -1614,6 +1902,8 @@ struct ContentView: View {
         navigating = false
         arrived = false
         route = nil
+        openedSavedRoute = false
+        routeWaypointPlan = []
         previewStartCoordinate = nil
         routeOptions = []
         selectedRouteIndex = 0
@@ -1649,6 +1939,7 @@ private struct RouteOverviewMap: UIViewRepresentable {
     let start: CLLocationCoordinate2D
     let destination: CLLocationCoordinate2D
     let destinationName: String
+    let waypoints: [RideWaypoint]
     let fitRequest: Int
 
     func makeCoordinator() -> Coordinator {
@@ -1663,7 +1954,7 @@ private struct RouteOverviewMap: UIViewRepresentable {
 
     func updateUIView(_ map: OverviewMapView, context: Context) {
         map.show(polyline, from: start, to: destination,
-                 destinationName: destinationName, fitRequest: fitRequest)
+                 destinationName: destinationName, waypoints: waypoints, fitRequest: fitRequest)
     }
 
     final class OverviewMapView: UIView {
@@ -1688,7 +1979,8 @@ private struct RouteOverviewMap: UIViewRepresentable {
         }
 
         func show(_ polyline: MKPolyline, from start: CLLocationCoordinate2D,
-                  to destination: CLLocationCoordinate2D, destinationName: String, fitRequest: Int) {
+                  to destination: CLLocationCoordinate2D, destinationName: String,
+                  waypoints: [RideWaypoint], fitRequest: Int) {
             if route !== polyline {
                 if let route { map.removeOverlay(route) }
                 map.removeAnnotations(endpoints)
@@ -1697,7 +1989,9 @@ private struct RouteOverviewMap: UIViewRepresentable {
                 endpoints = [
                     Endpoint(start, title: "Start", isStart: true),
                     Endpoint(destination, title: destinationName, isStart: false)
-                ]
+                ] + waypoints.enumerated().map { index, waypoint in
+                    Endpoint(waypoint.point.coordinate, title: waypoint.name, isStart: false, stop: index + 1)
+                }
                 map.addOverlay(polyline, level: .aboveRoads)
                 map.addAnnotations(endpoints)
 
@@ -1706,7 +2000,10 @@ private struct RouteOverviewMap: UIViewRepresentable {
                 let endpointBounds = MKMapRect(x: min(startPoint.x, endPoint.x), y: min(startPoint.y, endPoint.y),
                                               width: max(1, abs(startPoint.x - endPoint.x)),
                                               height: max(1, abs(startPoint.y - endPoint.y)))
-                let combined = polyline.boundingMapRect.union(endpointBounds)
+                let combined = waypoints.reduce(polyline.boundingMapRect.union(endpointBounds)) { area, waypoint in
+                    let point = MKMapPoint(waypoint.point.coordinate)
+                    return area.union(MKMapRect(x: point.x, y: point.y, width: 1, height: 1))
+                }
                 let minimumSpan = 140 * MKMapPointsPerMeterAtLatitude(start.latitude)
                 routeBounds = combined.insetBy(dx: -max(0, minimumSpan - combined.width) / 2,
                                                dy: -max(0, minimumSpan - combined.height) / 2)
@@ -1740,11 +2037,13 @@ private struct RouteOverviewMap: UIViewRepresentable {
         let coordinate: CLLocationCoordinate2D
         let title: String?
         let isStart: Bool
+        let stop: Int?
 
-        init(_ coordinate: CLLocationCoordinate2D, title: String, isStart: Bool) {
+        init(_ coordinate: CLLocationCoordinate2D, title: String, isStart: Bool, stop: Int? = nil) {
             self.coordinate = coordinate
             self.title = title
             self.isStart = isStart
+            self.stop = stop
         }
     }
 
@@ -1765,8 +2064,9 @@ private struct RouteOverviewMap: UIViewRepresentable {
             let marker = (mapView.dequeueReusableAnnotationView(withIdentifier: identifier) as? MKMarkerAnnotationView)
                 ?? MKMarkerAnnotationView(annotation: endpoint, reuseIdentifier: identifier)
             marker.annotation = endpoint
-            marker.markerTintColor = endpoint.isStart ? .systemGreen : .systemRed
-            marker.glyphImage = UIImage(systemName: endpoint.isStart ? "bicycle" : "flag.fill")
+            marker.markerTintColor = endpoint.stop != nil ? .systemOrange : (endpoint.isStart ? .systemGreen : .systemRed)
+            marker.glyphImage = endpoint.stop == nil ? UIImage(systemName: endpoint.isStart ? "bicycle" : "flag.fill") : nil
+            marker.glyphText = endpoint.stop.map { String($0) }
             marker.titleVisibility = .hidden
             marker.displayPriority = .required
             marker.collisionMode = .none

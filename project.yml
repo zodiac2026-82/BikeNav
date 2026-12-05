@@ -12,6 +12,11 @@ targets:
       - GeofabrikRouter.swift
       - OSMPreparation.swift
       - BikeRoute.swift
+      - RidePlanning.swift
+      - GPXRoute.swift
+      - RouteLibraryView.swift
+      - WaypointPlanner.swift
+      - RideOptionsView.swift
       - RouteElevation.swift
       - RoutingDiagnostics.swift
       - NavigationMap.swift
@@ -34,6 +39,13 @@ targets:
       path: BikeNav-Info.plist
       properties:
         NSSupportsLiveActivities: true
+        UTImportedTypeDeclarations:
+          - UTTypeIdentifier: com.topografix.gpx
+            UTTypeDescription: GPS Exchange File
+            UTTypeConformsTo: [public.xml]
+            UTTypeTagSpecification:
+              public.filename-extension: [gpx]
+              public.mime-type: [application/gpx+xml]
         UIBackgroundModes:
           - location
           - audio

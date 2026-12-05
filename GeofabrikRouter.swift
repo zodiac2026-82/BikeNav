@@ -1,11 +1,6 @@
 import Foundation
 import MapKit
 
-struct RoutePoint {
-    let lat: Double
-    let lon: Double
-}
-
 actor GeofabrikRouter {
     typealias Window = GeofabrikExtracts.Window
 
@@ -28,12 +23,7 @@ actor GeofabrikRouter {
             let summary: Summary
             let legs: [Leg]
         }
-        struct Alternate: Decodable {
-            let trip: Trip
-        }
-
         let trip: Trip
-        let alternates: [Alternate]?
     }
 
     private enum RoutingError: LocalizedError {
@@ -65,14 +55,36 @@ actor GeofabrikRouter {
         URL.applicationSupportDirectory.appendingPathComponent("GeofabrikRouting-v1", isDirectory: true)
     }
 
-    func routes(from start: RoutePoint, to end: RoutePoint, around rectangle: MKMapRect,
-                preferQuieterRoads: Bool, trace: RoutingTrace, progress: (String) async -> Void) async throws -> [BikeRoute] {
+    func routes(locations: [RoutePoint], waypointNames: [String], around rectangle: MKMapRect,
+                profiles: [OSMRouteProfile], speed: Double?, trace: RoutingTrace,
+                progress: (String) async -> Void) async throws -> [BikeRoute] {
         let window = Window(rectangle, buffer: 4000)
         let core = Window(rectangle, buffer: 0)
         let graph = try await graphDirectory(covering: window, core: core, trace: trace, progress: progress)
         try Task.checkCancellation()
         await progress("Finding OSM routes…")
-        return try await calculate(from: start, to: end, using: graph, preferQuieterRoads: preferQuieterRoads, trace: trace)
+        var routes: [BikeRoute] = []
+        var shapes: [[String]: Int] = [:]
+        var lastError: Error?
+        for profile in profiles {
+            do {
+                let trip = try await calculate(locations: locations, using: graph, profile: profile,
+                                               speed: speed, trace: trace)
+                let shape = trip.legs.map(\.shape)
+                if let index = shapes[shape] {
+                    routes[index].profiles.append(profile)
+                } else {
+                    let route = try makeRoute(trip, profile: profile, graph: graph, waypointNames: waypointNames)
+                    shapes[shape] = routes.count
+                    routes.append(route)
+                }
+            } catch {
+                try Task.checkCancellation()
+                lastError = error
+            }
+        }
+        if routes.isEmpty { throw lastError ?? RoutingError.invalidData }
+        return routes
     }
 
     private func graphDirectory(covering window: Window, core: Window, trace: RoutingTrace,
@@ -178,51 +190,103 @@ actor GeofabrikRouter {
         return .native(String(cString: error))
     }
 
-    private func calculate(from start: RoutePoint, to end: RoutePoint, using graph: URL,
-                           preferQuieterRoads: Bool, trace: RoutingTrace) async throws -> [BikeRoute] {
-        var request: [String: Any] = [
-            "locations": [["lat": start.lat, "lon": start.lon], ["lat": end.lat, "lon": end.lon]],
+    private func calculate(locations: [RoutePoint], using graph: URL, profile: OSMRouteProfile,
+                           speed: Double?, trace: RoutingTrace) async throws -> Response.Trip {
+        var bicycle: [String: Any] = ["use_roads": profile.roadPreference]
+        if let speed { bicycle["cycling_speed"] = speed }
+        let request: [String: Any] = [
+            "locations": locations.map { ["lat": $0.lat, "lon": $0.lon, "type": "break"] as [String: Any] },
             "costing": "bicycle",
             "units": "kilometers",
-            "alternates": 2
+            "costing_options": ["bicycle": bicycle]
         ]
-        if preferQuieterRoads {
-            request["costing_options"] = ["bicycle": ["use_roads": 0]]
+        trace.mark("route.start profile=\(profile.rawValue)")
+        let reply = try await query(request, graph: graph, traceAttributes: false)
+        trace.mark("route.native.end profile=\(profile.rawValue)")
+        try Task.checkCancellation()
+        let decoder = JSONDecoder()
+        decoder.keyDecodingStrategy = .convertFromSnakeCase
+        return try decoder.decode(Response.self, from: Data(reply.utf8)).trip
+    }
+
+    func surface(for route: BikeRoute) async throws -> RouteSurface? {
+        guard let graph = route.graph else { return route.surface }
+        guard !route.traceShapes.isEmpty else { return route.surface }
+        struct Attributes: Decodable {
+            struct Edge: Decodable {
+                let length: Double?
+                let use: String?
+                let surface: String?
+                let cycleLane: String?
+            }
+
+            let edges: [Edge]
         }
+        let decoder = JSONDecoder()
+        decoder.keyDecodingStrategy = .convertFromSnakeCase
+        var edges: [Attributes.Edge] = []
+        for shape in route.traceShapes {
+            try Task.checkCancellation()
+            let request: [String: Any] = [
+                "encoded_polyline": shape, "costing": "bicycle", "units": "kilometers",
+                "shape_match": "edge_walk",
+                "filters": ["action": "include", "attributes": ["edge.length", "edge.use", "edge.surface", "edge.cycle_lane"]]
+            ]
+            let reply = try await query(request, graph: graph, traceAttributes: true)
+            edges.append(contentsOf: try decoder.decode(Attributes.self, from: Data(reply.utf8)).edges)
+        }
+        var breakdown = RouteSurface()
+        for edge in edges {
+            guard let length = edge.length, length.isFinite, length > 0 else { continue }
+            let metres = length * 1000
+            if edge.use == "cycleway" {
+                breakdown.cyclePaths += metres
+            } else if let lane = edge.cycleLane, ["dedicated", "separated"].contains(lane) {
+                breakdown.roadsWithBikeLanes += metres
+            }
+            switch edge.surface {
+            case "paved_smooth", "paved", "paved_rough":
+                breakdown.paved += metres
+            case "compacted", "dirt", "gravel", "path", "impassable":
+                breakdown.unpaved += metres
+            default:
+                breakdown.unknown += metres
+            }
+        }
+        return breakdown.hasData ? breakdown : nil
+    }
+
+    private func query(_ request: [String: Any], graph: URL, traceAttributes: Bool) async throws -> String {
         let payload = String(decoding: try JSONSerialization.data(withJSONObject: request), as: UTF8.self)
         let config = try configPath()
-        trace.mark("route.start")
-        let reply: String = try await runNative {
+        return try await runNative {
             var error: UnsafeMutablePointer<CChar>?
             defer { bikenav_free_graph_string(error) }
-            guard let result = bikenav_route_graph(config, graph.path, payload, &error) else {
-                throw Self.nativeError(error)
-            }
+            let result = traceAttributes
+                ? bikenav_trace_graph(config, graph.path, payload, &error)
+                : bikenav_route_graph(config, graph.path, payload, &error)
+            guard let result else { throw Self.nativeError(error) }
             defer { bikenav_free_graph_string(result) }
             return String(cString: result)
         }
-        trace.mark("route.native.end")
-        try Task.checkCancellation()
-
-        let decoder = JSONDecoder()
-        decoder.keyDecodingStrategy = .convertFromSnakeCase
-        let response = try decoder.decode(Response.self, from: Data(reply.utf8))
-        let trips = [response.trip] + (response.alternates ?? []).map(\.trip)
-        var shapes = Set<[String]>()
-        return try trips.filter { trip in
-            shapes.insert(trip.legs.map(\.shape)).inserted
-        }.prefix(3).map(makeRoute)
     }
 
-    private func makeRoute(_ trip: Response.Trip) throws -> BikeRoute {
+    private func makeRoute(_ trip: Response.Trip, profile: OSMRouteProfile, graph: URL,
+                           waypointNames: [String]) throws -> BikeRoute {
+        var legEnds: [RoutePoint] = []
         var points: [RoutePoint] = []
         var steps: [BikeRoute.Step] = []
         var namedDistance: [String: Double] = [:]
-        for leg in trip.legs {
+        for (legIndex, leg) in trip.legs.enumerated() {
             let line = try Self.decodeShape(leg.shape)
-            guard !line.isEmpty else { throw RoutingError.invalidData }
-            points.append(contentsOf: line)
-            for maneuver in leg.maneuvers {
+            guard let last = line.last else { throw RoutingError.invalidData }
+            legEnds.append(last)
+            if points.last == line.first {
+                points.append(contentsOf: line.dropFirst())
+            } else {
+                points.append(contentsOf: line)
+            }
+            for (index, maneuver) in leg.maneuvers.enumerated() {
                 if let length = maneuver.length, length > 0,
                    let name = maneuver.streetNames?.first(where: { !$0.isEmpty }) {
                     namedDistance[name, default: 0] += length
@@ -230,8 +294,11 @@ actor GeofabrikRouter {
                 guard !maneuver.instruction.isEmpty else { continue }
                 guard line.indices.contains(maneuver.endShapeIndex) else { throw RoutingError.invalidData }
                 let point = line[maneuver.endShapeIndex]
+                let instruction = waypointNames.indices.contains(legIndex) && index == leg.maneuvers.count - 1
+                    ? "Reach waypoint \(waypointNames[legIndex])"
+                    : maneuver.instruction
                 steps.append(BikeRoute.Step(
-                    instructions: maneuver.instruction,
+                    instructions: instruction,
                     end: CLLocationCoordinate2D(latitude: point.lat, longitude: point.lon)
                 ))
             }
@@ -240,8 +307,11 @@ actor GeofabrikRouter {
         let name = namedDistance.sorted { first, second in
             first.value == second.value ? first.key < second.key : first.value > second.value
         }.prefix(2).map(\.key).joined(separator: " / ")
-        return BikeRoute(distance: trip.summary.length * 1000,
-                         expectedTravelTime: trip.summary.time, points: points, steps: steps, name: name)
+        var route = BikeRoute(distance: trip.summary.length * 1000,
+                              expectedTravelTime: trip.summary.time, points: points, steps: steps, name: name,
+                              profiles: [profile], legEnds: legEnds, graph: graph)
+        route.traceShapes = trip.legs.map(\.shape)
+        return route
     }
 
     private static func decodeShape(_ encoded: String) throws -> [RoutePoint] {

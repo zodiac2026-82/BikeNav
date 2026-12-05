@@ -15,33 +15,63 @@ struct BikeRoute {
     let hasHighways: Bool?
     let advisoryNotices: [String]
     let usesOpenStreetMap: Bool
+    var profiles: [OSMRouteProfile] = []
+    var legEnds: [RoutePoint] = []
+    var graph: URL?
+    var traceShapes: [String] = []
+    var surface: RouteSurface?
+    var fixedTrack = false
 
-    init(apple route: MKRoute) {
+    var points: [RoutePoint] {
+        UnsafeBufferPointer(start: polyline.points(), count: polyline.pointCount)
+            .map { RoutePoint($0.coordinate) }
+    }
+
+    init(apple route: MKRoute, intermediateWaypoint: String? = nil) {
         name = route.name
         distance = route.distance
         expectedTravelTime = route.expectedTravelTime
         polyline = route.polyline
-        steps = route.steps.compactMap { step in
+        var routeSteps = route.steps.enumerated().compactMap { index, step -> Step? in
             guard !step.instructions.isEmpty, step.polyline.pointCount > 0 else { return nil }
-            return Step(instructions: step.instructions,
+            let instruction: String
+            if let waypoint = intermediateWaypoint, index == route.steps.count - 1, step.distance <= 25 {
+                instruction = "Reach waypoint \(waypoint)"
+            } else {
+                instruction = step.instructions
+            }
+            return Step(instructions: instruction,
                         end: step.polyline.points()[step.polyline.pointCount - 1].coordinate)
         }
+        if let waypoint = intermediateWaypoint, let last = route.steps.last, last.distance > 25,
+           route.polyline.pointCount > 0 {
+            routeSteps.append(Step(instructions: "Reach waypoint \(waypoint)",
+                                   end: route.polyline.points()[route.polyline.pointCount - 1].coordinate))
+        }
+        steps = routeSteps
         hasHighways = route.hasHighways
         advisoryNotices = route.advisoryNotices
         usesOpenStreetMap = false
     }
 
     init(distance: Double, expectedTravelTime: TimeInterval, points: [RoutePoint], steps: [Step],
-         name: String = "") {
+         name: String = "", usesOpenStreetMap: Bool = true, profiles: [OSMRouteProfile] = [],
+         legEnds: [RoutePoint] = [], graph: URL? = nil, surface: RouteSurface? = nil,
+         fixedTrack: Bool = false, hasHighways: Bool? = nil, advisoryNotices: [String] = []) {
         self.name = name
         self.distance = distance
         self.expectedTravelTime = expectedTravelTime
         let coordinates = points.map { CLLocationCoordinate2D(latitude: $0.lat, longitude: $0.lon) }
         polyline = MKPolyline(coordinates: coordinates, count: coordinates.count)
         self.steps = steps
-        hasHighways = nil
-        advisoryNotices = []
-        usesOpenStreetMap = true
+        self.hasHighways = hasHighways
+        self.advisoryNotices = advisoryNotices
+        self.usesOpenStreetMap = usesOpenStreetMap
+        self.profiles = profiles
+        self.legEnds = legEnds
+        self.graph = graph
+        self.surface = surface
+        self.fixedTrack = fixedTrack
     }
 }
 

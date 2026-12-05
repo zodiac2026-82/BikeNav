@@ -20,6 +20,11 @@ jobs:
           swiftc OffRouteDetector.swift Tests/OffRouteDetectorTests.swift -o "$RUNNER_TEMP/reroute-test"
           "$RUNNER_TEMP/reroute-test"
 
+      - name: Check GPX round-trip
+        run: |
+          swiftc RidePlanning.swift BikeRoute.swift GPXRoute.swift Tests/GPXRouteTests.swift -o "$RUNNER_TEMP/gpx-test"
+          "$RUNNER_TEMP/gpx-test"
+
       - name: Check voice cue timing
         run: |
           swiftc TurnCueProgress.swift Tests/TurnCueProgressTests.swift -o "$RUNNER_TEMP/turn-cue-test"
@@ -105,7 +110,7 @@ jobs:
           xcrun lipo -archs "$binary" | grep -w arm64
           xcrun otool -D "$binary" | grep -F '@rpath/BikeNavValhalla.framework/BikeNavValhalla'
           xcrun nm -gU "$binary" > "$RUNNER_TEMP/bikenav-valhalla-symbols.txt"
-          for symbol in _bikenav_build_graph _bikenav_route_graph; do
+          for symbol in _bikenav_build_graph _bikenav_route_graph _bikenav_trace_graph; do
             awk -v symbol="$symbol" '$3 == symbol { print; found = 1 } END { exit !found }' "$RUNNER_TEMP/bikenav-valhalla-symbols.txt"
           done
           test -s NativeValhalla/valhalla-default.json
