@@ -228,6 +228,7 @@ struct ContentView: View {
     @State private var showingRoutingLogs = false
     @State private var showingSavedRoutes = false
     @State private var showingWaypoints = false
+    @State private var waypointToDelete: RideWaypoint?
     @State private var showingRideOptions = false
     @State private var namingRoute = false
     @State private var routeName = ""
@@ -269,7 +270,8 @@ struct ContentView: View {
         longitude: 138.6007
     )
 
-    @State private var camera: MapCameraPosition = .automatic
+    @State private var planningRegion: MKCoordinateRegion?
+    @State private var centreMapRequest = 0
 
     @State private var destinationText = ""
     @State private var destination: MKMapItem?
@@ -320,16 +322,19 @@ struct ContentView: View {
                              add: addSavedRoute, remove: removeSavedRoutes)
         }
         .sheet(isPresented: $showingWaypoints, onDismiss: {
-            if waypoints != waypointsBeforeEditing, route != nil {
-                openedSavedRoute = false
-                refreshPreview()
-            }
+            if waypoints != waypointsBeforeEditing { refreshAfterWaypointEdit() }
         }) {
             WaypointPlanner(centre: previewStartCoordinate ?? searchCentre, waypoints: $waypoints) { pin in
                 clearRoute()
                 pinnedDestination = pin
                 destinationText = pin.name
             }
+        }
+        .alert("Delete waypoint?", isPresented: deletingWaypoint, presenting: waypointToDelete) { waypoint in
+            Button("OK", role: .destructive) { deleteWaypoint(waypoint) }
+            Button("Cancel", role: .cancel) { waypointToDelete = nil }
+        } message: { waypoint in
+            Text(waypoint.name)
         }
         .sheet(isPresented: $showingRideOptions) {
             RideOptionsView(profile: $preferredOSMProfile, preferGentlerClimbs: $preferGentlerClimbs,
@@ -396,13 +401,9 @@ struct ContentView: View {
 
             gps.start()
 
-            camera = .region(
-                MKCoordinateRegion(
-                    center: demoStart,
-                    latitudinalMeters: 12000,
-                    longitudinalMeters: 12000
-                )
-            )
+            if planningRegion == nil {
+                setPlanningRegion(center: demoStart, metres: 12000)
+            }
         }
         .onReceive(
             gps.$location.compactMap { $0 }
@@ -419,13 +420,7 @@ struct ContentView: View {
             } else if !didCenter && route == nil {
                 didCenter = true
 
-                camera = .region(
-                    MKCoordinateRegion(
-                        center: location.coordinate,
-                        latitudinalMeters: 1500,
-                        longitudinalMeters: 1500
-                    )
-                )
+                setPlanningRegion(center: location.coordinate, metres: 1500)
             }
         }
         .task { await osmPreparation.restore() }
@@ -491,12 +486,20 @@ struct ContentView: View {
                     .accessibilityLabel(rotateNavigationMap ? "Switch to north up" : "Follow phone heading")
                     .padding()
                 }
-        } else if let route, let start = previewStartCoordinate, let destination {
-            RouteOverviewMap(polyline: route.polyline, start: start,
-                             destination: destination.location.coordinate,
-                             destinationName: destination.name ?? "Destination", waypoints: routeWaypointPlan,
-                             fitRequest: previewFitRequest)
-                .overlay(alignment: .topTrailing) {
+        } else {
+            planningMap
+        }
+    }
+
+    private var planningMap: some View {
+        RouteOverviewMap(polyline: route?.polyline, start: previewStartCoordinate,
+                         destination: destination?.location.coordinate,
+                         destinationName: destination?.name ?? "Destination",
+                         waypoints: route == nil ? waypoints : routeWaypointPlan,
+                         region: planningRegion, centreRequest: centreMapRequest,
+                         fitRequest: previewFitRequest, onLongPress: handleMapLongPress)
+            .overlay(alignment: .topTrailing) {
+                if route != nil {
                     Button {
                         previewFitRequest += 1
                     } label: {
@@ -508,38 +511,22 @@ struct ContentView: View {
                     .accessibilityLabel("Fit full route")
                     .padding(8)
                 }
-        } else {
-            Map(position: $camera) {
-                UserAnnotation()
-
-                if let destination {
-                    Marker(item: destination).tint(.red)
-                }
-
-                if let route {
-                    MapPolyline(route.polyline)
-                        .stroke(.blue, lineWidth: 6)
-                }
-            }
-            .mapStyle(.standard(elevation: .flat))
-            .mapControls {
-                MapCompass()
-                MapScaleView()
             }
             .overlay(alignment: .bottomTrailing) {
-                Button {
-                    centerOnUser()
-                } label: {
-                    Image(systemName: NavigationMap.arrow)
-                        .font(.title2)
-                        .padding(14)
-                        .background(.regularMaterial, in: Circle())
-                        .shadow(radius: 3)
+                if route == nil {
+                    Button {
+                        centerOnUser()
+                    } label: {
+                        Image(systemName: NavigationMap.arrow)
+                            .font(.title2)
+                            .padding(14)
+                            .background(.regularMaterial, in: Circle())
+                            .shadow(radius: 3)
+                    }
+                    .accessibilityLabel("Centre on my location")
+                    .padding()
                 }
-                .accessibilityLabel("Centre on my location")
-                .padding()
             }
-        }
     }
 
 
@@ -567,7 +554,6 @@ struct ContentView: View {
                         focusedAddress = nil
                         showingSavedRoutes = true
                     }
-                    Button("Waypoints", systemImage: "mappin.and.ellipse") { editWaypoints() }
                     Button("Ride preferences", systemImage: "slider.horizontal.3") {
                         focusedAddress = nil
                         showingRideOptions = true
@@ -635,22 +621,43 @@ struct ContentView: View {
         }
     }
 
-    @ViewBuilder
     private var plannerSummary: some View {
-        if !waypoints.isEmpty || eBikeMode || preferGentlerClimbs {
+        ViewThatFits(in: .horizontal) {
             HStack(spacing: 10) {
-                if !waypoints.isEmpty {
-                    Button {
-                        editWaypoints()
-                    } label: {
-                        Label(waypoints.count == 1 ? "1 waypoint" : "\(waypoints.count) waypoints", systemImage: "mappin")
-                    }
-                }
+                waypointCountButton
+                ridePreferenceBadges
+            }
+            VStack(alignment: .leading, spacing: 4) {
+                waypointCountButton
+                ridePreferenceBadges
+            }
+        }
+        .disabled(calculating)
+    }
+
+    private var waypointCountButton: some View {
+        Button(action: editWaypoints) {
+            HStack(spacing: 7) {
+                Label(waypoints.count == 1 ? "1 waypoint" : "\(waypoints.count) waypoints", systemImage: "mappin")
+                Image(systemName: "chevron.right")
+                    .font(.caption2.weight(.semibold))
+                    .accessibilityHidden(true)
+            }
+            .font(.subheadline.weight(.semibold))
+            .frame(minHeight: 30)
+        }
+        .buttonStyle(.bordered)
+        .accessibilityHint("Open the waypoint list to search or reorder stops")
+    }
+
+    @ViewBuilder
+    private var ridePreferenceBadges: some View {
+        if eBikeMode || preferGentlerClimbs {
+            HStack(spacing: 10) {
                 if eBikeMode { Text("E-bike") }
                 if preferGentlerClimbs { Text("Gentler climbs") }
             }
             .font(.caption)
-            .disabled(calculating)
         }
     }
 
@@ -1282,6 +1289,37 @@ struct ContentView: View {
         selectRoute(restored)
     }
 
+    private var deletingWaypoint: Binding<Bool> {
+        Binding(get: { waypointToDelete != nil }, set: { if !$0 { waypointToDelete = nil } })
+    }
+
+    private func handleMapLongPress(_ press: RouteOverviewMap.WaypointPress) {
+        guard !calculating, !navigating, waypointToDelete == nil else { return }
+        switch press {
+        case .add(let coordinate):
+            guard CLLocationCoordinate2DIsValid(coordinate) else { return }
+            let names = Set(waypoints.map(\.name))
+            let number = (1...(waypoints.count + 1)).first { !names.contains("Waypoint \($0)") } ?? 1
+            waypoints.append(RideWaypoint(name: "Waypoint \(number)", point: RoutePoint(coordinate)))
+            refreshAfterWaypointEdit()
+        case .delete(let id):
+            waypointToDelete = waypoints.first { $0.id == id }
+        }
+    }
+
+    private func deleteWaypoint(_ waypoint: RideWaypoint) {
+        waypointToDelete = nil
+        guard let index = waypoints.firstIndex(where: { $0.id == waypoint.id }) else { return }
+        waypoints.remove(at: index)
+        refreshAfterWaypointEdit()
+    }
+
+    private func refreshAfterWaypointEdit() {
+        guard route != nil else { return }
+        openedSavedRoute = false
+        refreshPreview()
+    }
+
     private func editWaypoints() {
         focusedAddress = nil
         waypointsBeforeEditing = waypoints
@@ -1904,13 +1942,13 @@ struct ContentView: View {
             return
         }
 
-        camera = .region(
-            MKCoordinateRegion(
-                center: location.coordinate,
-                latitudinalMeters: 1000,
-                longitudinalMeters: 1000
-            )
-        )
+        didCenter = true
+        setPlanningRegion(center: location.coordinate, metres: 1000)
+    }
+
+    private func setPlanningRegion(center: CLLocationCoordinate2D, metres: Double) {
+        planningRegion = MKCoordinateRegion(center: center, latitudinalMeters: metres, longitudinalMeters: metres)
+        centreMapRequest += 1
     }
 
     // MARK: - Clear Route
@@ -1953,12 +1991,20 @@ struct ContentView: View {
 
 
 private struct RouteOverviewMap: UIViewRepresentable {
-    let polyline: MKPolyline
-    let start: CLLocationCoordinate2D
-    let destination: CLLocationCoordinate2D
+    enum WaypointPress {
+        case add(CLLocationCoordinate2D)
+        case delete(UUID)
+    }
+
+    let polyline: MKPolyline?
+    let start: CLLocationCoordinate2D?
+    let destination: CLLocationCoordinate2D?
     let destinationName: String
     let waypoints: [RideWaypoint]
+    let region: MKCoordinateRegion?
+    let centreRequest: Int
     let fitRequest: Int
+    let onLongPress: (WaypointPress) -> Void
 
     func makeCoordinator() -> Coordinator {
         Coordinator()
@@ -1967,27 +2013,37 @@ private struct RouteOverviewMap: UIViewRepresentable {
     func makeUIView(context: Context) -> OverviewMapView {
         let overview = OverviewMapView(frame: .zero)
         overview.map.delegate = context.coordinator
+        let longPress = UILongPressGestureRecognizer(target: context.coordinator,
+                                                     action: #selector(Coordinator.handleLongPress(_:)))
+        overview.map.addGestureRecognizer(longPress)
         return overview
     }
 
     func updateUIView(_ map: OverviewMapView, context: Context) {
-        map.show(polyline, from: start, to: destination,
-                 destinationName: destinationName, waypoints: waypoints, fitRequest: fitRequest)
+        context.coordinator.onLongPress = onLongPress
+        map.show(polyline, from: start, to: destination, destinationName: destinationName,
+                 waypoints: waypoints, region: region, centreRequest: centreRequest, fitRequest: fitRequest)
     }
 
     final class OverviewMapView: UIView {
         let map = MKMapView(frame: .zero)
         private var route: MKPolyline?
         private var endpoints: [Endpoint] = []
+        private var lastWaypoints: [RideWaypoint] = []
+        private var destinationKey: RoutePoint?
+        private var lastDestinationName: String?
+        private var startKey: RoutePoint?
         private var routeBounds: MKMapRect = .null
         private var fittedSize: CGSize = .zero
         private var fitRequest: Int?
+        private var centreRequest: Int?
+        private var pendingRegion: MKCoordinateRegion?
 
         override init(frame: CGRect) {
             super.init(frame: frame)
             map.showsUserLocation = true
-            map.showsCompass = false
-            map.isRotateEnabled = false
+            map.showsCompass = true
+            map.showsScale = true
             map.isPitchEnabled = false
             addSubview(map)
         }
@@ -1996,50 +2052,88 @@ private struct RouteOverviewMap: UIViewRepresentable {
             return nil
         }
 
-        func show(_ polyline: MKPolyline, from start: CLLocationCoordinate2D,
-                  to destination: CLLocationCoordinate2D, destinationName: String,
-                  waypoints: [RideWaypoint], fitRequest: Int) {
+        func show(_ polyline: MKPolyline?, from start: CLLocationCoordinate2D?,
+                  to destination: CLLocationCoordinate2D?, destinationName: String,
+                  waypoints: [RideWaypoint], region: MKCoordinateRegion?, centreRequest: Int, fitRequest: Int) {
             if route !== polyline {
                 if let route { map.removeOverlay(route) }
-                map.removeAnnotations(endpoints)
-
+                if let polyline { map.addOverlay(polyline, level: .aboveRoads) }
                 route = polyline
-                endpoints = [
-                    Endpoint(start, title: "Start", isStart: true),
-                    Endpoint(destination, title: destinationName, isStart: false)
-                ] + waypoints.enumerated().map { index, waypoint in
-                    Endpoint(waypoint.point.coordinate, title: waypoint.name, isStart: false, stop: index + 1)
-                }
-                map.addOverlay(polyline, level: .aboveRoads)
-                map.addAnnotations(endpoints)
-
-                let startPoint = MKMapPoint(start)
-                let endPoint = MKMapPoint(destination)
-                let endpointBounds = MKMapRect(x: min(startPoint.x, endPoint.x), y: min(startPoint.y, endPoint.y),
-                                              width: max(1, abs(startPoint.x - endPoint.x)),
-                                              height: max(1, abs(startPoint.y - endPoint.y)))
-                let combined = waypoints.reduce(polyline.boundingMapRect.union(endpointBounds)) { area, waypoint in
-                    let point = MKMapPoint(waypoint.point.coordinate)
-                    return area.union(MKMapRect(x: point.x, y: point.y, width: 1, height: 1))
-                }
-                let minimumSpan = 140 * MKMapPointsPerMeterAtLatitude(start.latitude)
-                routeBounds = combined.insetBy(dx: -max(0, minimumSpan - combined.width) / 2,
-                                               dy: -max(0, minimumSpan - combined.height) / 2)
                 fittedSize = .zero
+                routeBounds = .null
+                map.showsCompass = polyline == nil
+                map.showsScale = polyline == nil
+                map.isRotateEnabled = polyline == nil
+                if polyline != nil {
+                    pendingRegion = nil
+                    let camera = map.camera
+                    if camera.heading != 0 {
+                        camera.heading = 0
+                        map.setCamera(camera, animated: false)
+                    }
+                }
             }
 
+            let destinationKey = destination.map { RoutePoint($0) }
+            let startKey = start.map { RoutePoint($0) }
+            if waypoints != lastWaypoints || destinationKey != self.destinationKey ||
+                startKey != self.startKey || destinationName != lastDestinationName {
+                map.removeAnnotations(endpoints)
+                endpoints = waypoints.enumerated().map { index, waypoint in
+                    Endpoint(waypoint.point.coordinate, title: waypoint.name, isStart: false,
+                             stop: index + 1, waypointID: waypoint.id)
+                }
+                if let start { endpoints.append(Endpoint(start, title: "Start", isStart: true)) }
+                if let destination {
+                    endpoints.append(Endpoint(destination, title: destinationName, isStart: false))
+                }
+                map.addAnnotations(endpoints)
+                lastWaypoints = waypoints
+                self.destinationKey = destinationKey
+                self.startKey = startKey
+                lastDestinationName = destinationName
+                fittedSize = .zero
+                routeBounds = .null
+            }
+
+            if self.centreRequest != centreRequest, let region {
+                self.centreRequest = centreRequest
+                if polyline == nil {
+                    pendingRegion = region
+                    setNeedsLayout()
+                }
+            }
+
+            guard let polyline else {
+                routeBounds = .null
+                return
+            }
             if self.fitRequest != fitRequest {
                 self.fitRequest = fitRequest
                 fittedSize = .zero
             }
-            if fittedSize != bounds.size { setNeedsLayout() }
+            if fittedSize != bounds.size || routeBounds.isNull {
+                let combined = endpoints.reduce(polyline.boundingMapRect) { area, endpoint in
+                    let point = MKMapPoint(endpoint.coordinate)
+                    return area.union(MKMapRect(x: point.x, y: point.y, width: 1, height: 1))
+                }
+                let minimumSpan = 140 * MKMapPointsPerMeterAtLatitude(start?.latitude ?? map.centerCoordinate.latitude)
+                routeBounds = combined.insetBy(dx: -max(0, minimumSpan - combined.width) / 2,
+                                               dy: -max(0, minimumSpan - combined.height) / 2)
+                setNeedsLayout()
+            }
         }
 
         override func layoutSubviews() {
             super.layoutSubviews()
             map.frame = bounds
             let size = bounds.size
-            guard size.width > 0, size.height > 0, size != fittedSize, !routeBounds.isNull else { return }
+            guard size.width > 0, size.height > 0 else { return }
+            if let pendingRegion {
+                self.pendingRegion = nil
+                map.setRegion(pendingRegion, animated: false)
+            }
+            guard size != fittedSize, !routeBounds.isNull else { return }
 
             // The map may gain or lose height when the summary, keyboard or safe area changes.
             // Fit after layout, leaving enough screen space for the endpoint pins.
@@ -2056,16 +2150,38 @@ private struct RouteOverviewMap: UIViewRepresentable {
         let title: String?
         let isStart: Bool
         let stop: Int?
+        let waypointID: UUID?
 
-        init(_ coordinate: CLLocationCoordinate2D, title: String, isStart: Bool, stop: Int? = nil) {
+        init(_ coordinate: CLLocationCoordinate2D, title: String, isStart: Bool,
+             stop: Int? = nil, waypointID: UUID? = nil) {
             self.coordinate = coordinate
             self.title = title
             self.isStart = isStart
             self.stop = stop
+            self.waypointID = waypointID
         }
     }
 
     final class Coordinator: NSObject, MKMapViewDelegate {
+        var onLongPress: ((WaypointPress) -> Void)?
+
+        @objc func handleLongPress(_ gesture: UILongPressGestureRecognizer) {
+            guard gesture.state == .began, let map = gesture.view as? MKMapView else { return }
+            let location = gesture.location(in: map)
+            let hits = map.annotations.compactMap { annotation -> (Endpoint, CGFloat)? in
+                guard let endpoint = annotation as? Endpoint, let view = map.view(for: annotation),
+                      !view.isHidden else { return nil }
+                let rect = view.convert(view.bounds, to: map).insetBy(dx: -6, dy: -6)
+                guard rect.contains(location) else { return nil }
+                return (endpoint, hypot(rect.midX - location.x, rect.midY - location.y))
+            }
+            if let pin = hits.min(by: { $0.1 < $1.1 })?.0 {
+                if let id = pin.waypointID { onLongPress?(.delete(id)) }
+            } else {
+                onLongPress?(.add(map.convert(location, toCoordinateFrom: map)))
+            }
+        }
+
         func mapView(_ mapView: MKMapView, rendererFor overlay: MKOverlay) -> MKOverlayRenderer {
             guard let line = overlay as? MKPolyline else { return MKOverlayRenderer(overlay: overlay) }
             let renderer = MKPolylineRenderer(polyline: line)
