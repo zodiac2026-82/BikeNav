@@ -19,6 +19,8 @@ actor GeofabrikRouter {
                 struct Maneuver: Decodable {
                     let instruction: String
                     let endShapeIndex: Int
+                    let streetNames: [String]?
+                    let length: Double?
                 }
                 let shape: String
                 let maneuvers: [Maneuver]
@@ -215,11 +217,17 @@ actor GeofabrikRouter {
     private func makeRoute(_ trip: Response.Trip) throws -> BikeRoute {
         var points: [RoutePoint] = []
         var steps: [BikeRoute.Step] = []
+        var namedDistance: [String: Double] = [:]
         for leg in trip.legs {
             let line = try Self.decodeShape(leg.shape)
             guard !line.isEmpty else { throw RoutingError.invalidData }
             points.append(contentsOf: line)
-            for maneuver in leg.maneuvers where !maneuver.instruction.isEmpty {
+            for maneuver in leg.maneuvers {
+                if let length = maneuver.length, length > 0,
+                   let name = maneuver.streetNames?.first(where: { !$0.isEmpty }) {
+                    namedDistance[name, default: 0] += length
+                }
+                guard !maneuver.instruction.isEmpty else { continue }
                 guard line.indices.contains(maneuver.endShapeIndex) else { throw RoutingError.invalidData }
                 let point = line[maneuver.endShapeIndex]
                 steps.append(BikeRoute.Step(
@@ -229,8 +237,11 @@ actor GeofabrikRouter {
             }
         }
         guard points.count >= 2 else { throw RoutingError.invalidData }
+        let name = namedDistance.sorted { first, second in
+            first.value == second.value ? first.key < second.key : first.value > second.value
+        }.prefix(2).map(\.key).joined(separator: " / ")
         return BikeRoute(distance: trip.summary.length * 1000,
-                         expectedTravelTime: trip.summary.time, points: points, steps: steps)
+                         expectedTravelTime: trip.summary.time, points: points, steps: steps, name: name)
     }
 
     private static func decodeShape(_ encoded: String) throws -> [RoutePoint] {

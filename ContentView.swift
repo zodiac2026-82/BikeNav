@@ -252,6 +252,7 @@ struct ContentView: View {
     @State private var routeOptions: [BikeRoute] = []
     @State private var selectedRouteIndex = 0
     @State private var showingRouteDetails = false
+    @State private var routeAscents: [UUID: Int] = [:]
     @State private var routeThumbnailMap: (routeID: UUID, snapshot: MKMapSnapshotter.Snapshot)?
     @AppStorage("avoidHighways") private var avoidHighways = false
     @State private var steps: [BikeRoute.Step] = []
@@ -940,8 +941,14 @@ struct ContentView: View {
 
 
     private var routeDetails: some View {
-        let shortest = routeOptions.map(\.distance).min()
-        let quickest = routeOptions.map(\.expectedTravelTime).min()
+        let options = routeOptions
+        let primary = options.first
+        let shortest = options.map { Int(($0.distance / 100).rounded()) }
+        let quickest = options.map { routeMinutes($0) }
+        let ascentValues = options.compactMap { routeAscents[$0.id] }
+        let lowestAscent = ascentValues.count == options.count ? distinctMinimum(ascentValues) : nil
+        let shortestDistance = distinctMinimum(shortest)
+        let quickestTime = distinctMinimum(quickest)
         let thumbnailBounds = routeOptions.reduce(MKMapRect.null) {
             $0.union($1.polyline.boundingMapRect)
         }
@@ -950,55 +957,85 @@ struct ContentView: View {
 
         return NavigationStack {
             List {
-                ForEach(routeOptions.indices, id: \.self) { index in
-                    let option = routeOptions[index]
-                    let isSelected = index == selectedRouteIndex
-                    Button {
-                        selectedRouteIndex = index
-                        selectRoute(option)
-                        showingRouteDetails = false
-                    } label: {
-                        HStack(spacing: 12) {
-                            VStack(alignment: .leading, spacing: 5) {
-                                Text("Route \(index + 1)")
-                                    .font(.headline)
+                Section {
+                    ForEach(options.indices, id: \.self) { index in
+                        let option = options[index]
+                        let isSelected = index == selectedRouteIndex
+                        Button {
+                            selectedRouteIndex = index
+                            selectRoute(option)
+                            showingRouteDetails = false
+                        } label: {
+                            HStack(spacing: 12) {
+                                VStack(alignment: .leading, spacing: 5) {
+                                    Text(index == 0 ? "Primary route" : "Alternative \(index)")
+                                        .font(.headline)
 
-                                if !option.name.isEmpty {
-                                    Text(option.name)
-                                }
-
-                                Text("\(formatDistance(option.distance)) · \(max(1, Int(option.expectedTravelTime / 60))) min")
-                                    .monospacedDigit()
-
-                                if routeOptions.count > 1 {
-                                    if option.distance == shortest {
-                                        Label("Shortest distance", systemImage: "ruler")
+                                    if !option.name.isEmpty {
+                                        Text(option.usesOpenStreetMap ? "Via \(option.name)" : option.name)
+                                            .lineLimit(2)
                                     }
-                                    if option.expectedTravelTime == quickest {
-                                        Label("Quickest estimate", systemImage: "clock")
+
+                                    let ascent = routeAscents[option.id]
+                                    Text(routeMetrics(option, ascent: ascent))
+                                        .monospacedDigit()
+
+                                    let strengths = [
+                                        quickest[index] == quickestTime ? "Fastest estimate" : nil,
+                                        shortest[index] == shortestDistance ? "Shortest" : nil,
+                                        ascent != nil && ascent == lowestAscent ? "Least climbing" : nil
+                                    ].compactMap { $0 }
+                                    if !strengths.isEmpty {
+                                        Text(strengths.joined(separator: " · "))
+                                            .font(.caption.weight(.semibold))
+                                            .foregroundStyle(.blue)
+                                    }
+
+                                    if index > 0, let primary,
+                                       let difference = routeDifference(option, relativeTo: primary) {
+                                        Text(difference)
+                                            .font(.caption)
+                                            .foregroundStyle(.secondary)
+                                    }
+
+                                    if let hasHighways = option.hasHighways {
+                                        Text(hasHighways ? "Includes highways" : "No highways reported")
+                                    }
+
+                                    ForEach(Array(option.advisoryNotices.enumerated()), id: \.offset) { _, notice in
+                                        Label(notice, systemImage: "exclamationmark.triangle")
                                     }
                                 }
+                                .frame(maxWidth: .infinity, alignment: .leading)
 
-                                if let hasHighways = option.hasHighways {
-                                    Text(hasHighways ? "Includes highways" : "No highways reported")
-                                }
-
-                                ForEach(Array(option.advisoryNotices.enumerated()), id: \.offset) { _, notice in
-                                    Label(notice, systemImage: "exclamationmark.triangle")
-                                }
+                                RouteThumbnail(polyline: option.polyline, bounds: thumbnailBounds, snapshot: snapshot)
                             }
-                            .frame(maxWidth: .infinity, alignment: .leading)
-
-                            RouteThumbnail(polyline: option.polyline, bounds: thumbnailBounds, snapshot: snapshot)
+                            .font(.subheadline)
+                            .foregroundStyle(.primary)
+                            .padding(.vertical, 8)
+                            .contentShape(Rectangle())
                         }
-                        .font(.subheadline)
-                        .foregroundStyle(.primary)
-                        .padding(.vertical, 8)
-                        .contentShape(Rectangle())
+                        .buttonStyle(.plain)
+                        .listRowBackground(isSelected ? Color(red: 0.51, green: 0.80, blue: 1).opacity(0.35) : nil)
+                        .accessibilityAddTraits(isSelected ? .isSelected : [])
                     }
-                    .buttonStyle(.plain)
-                    .listRowBackground(isSelected ? Color(red: 0.51, green: 0.80, blue: 1).opacity(0.35) : nil)
-                    .accessibilityAddTraits(isSelected ? .isSelected : [])
+                } footer: {
+                    if options.count > 1 {
+                        Text(primary?.usesOpenStreetMap == true
+                             ? "Valhalla finds each option using the same cycling preferences. Climb figures are terrain estimates."
+                             : "Apple Maps provides these route options. Climb figures are terrain estimates.")
+                    }
+                }
+            }
+            .task(id: options.map(\.id)) {
+                let current = Set(options.map(\.id))
+                routeAscents = routeAscents.filter { current.contains($0.key) }
+                for option in options where routeAscents[option.id] == nil {
+                    guard !Task.isCancelled else { return }
+                    if let metres = try? await RouteElevationView.estimatedAscent(for: option.polyline),
+                       !Task.isCancelled {
+                        routeAscents[option.id] = Int((Double(metres) / 10).rounded()) * 10
+                    }
                 }
             }
             .task(id: thumbnailRouteID) {
@@ -1018,6 +1055,38 @@ struct ContentView: View {
                 }
             }
         }
+    }
+
+
+    private func routeMinutes(_ route: BikeRoute) -> Int {
+        max(1, Int((route.expectedTravelTime / 60).rounded()))
+    }
+
+    private func distinctMinimum(_ values: [Int]) -> Int? {
+        guard let minimum = values.min(), values.contains(where: { $0 > minimum }) else { return nil }
+        return minimum
+    }
+
+    private func routeMetrics(_ route: BikeRoute, ascent: Int?) -> String {
+        let base = "\(formatDistance(route.distance)) · \(routeMinutes(route)) min"
+        if let ascent {
+            return base + " · ↑\(ascent) m"
+        }
+        return base
+    }
+
+    private func routeDifference(_ route: BikeRoute, relativeTo primary: BikeRoute) -> String? {
+        let minutes = routeMinutes(route) - routeMinutes(primary)
+        let metres = ((route.distance - primary.distance) / 100).rounded() * 100
+        var parts: [String] = []
+        if minutes != 0 {
+            parts.append("\(minutes > 0 ? "+" : "−")\(abs(minutes)) min")
+        }
+        if metres != 0 {
+            parts.append("\(metres > 0 ? "+" : "−")\(formatDistance(abs(metres)))")
+        }
+        guard !parts.isEmpty else { return nil }
+        return parts.joined(separator: " · ") + " vs primary"
     }
 
 

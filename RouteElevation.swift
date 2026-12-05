@@ -165,6 +165,15 @@ struct RouteElevationView: View {
     @State private var profile: ElevationProfile?
     @State private var unavailable = false
 
+    static func estimatedAscent(for polyline: MKPolyline) async throws -> Int {
+        try await profile(for: polyline).ascent
+    }
+
+    private static func profile(for polyline: MKPolyline) async throws -> ElevationProfile {
+        let points = Array(UnsafeBufferPointer(start: polyline.points(), count: polyline.pointCount))
+        return try await TerrainTiles.shared.profile(for: points)
+    }
+
     var body: some View {
         HStack(spacing: 12) {
             VStack(alignment: .leading, spacing: 2) {
@@ -200,9 +209,8 @@ struct RouteElevationView: View {
         .task {
             guard profile == nil else { return }
             unavailable = false
-            let points = Array(UnsafeBufferPointer(start: polyline.points(), count: polyline.pointCount))
             do {
-                let result = try await TerrainTiles.shared.profile(for: points)
+                let result = try await Self.profile(for: polyline)
                 try Task.checkCancellation()
                 profile = result
             } catch {
