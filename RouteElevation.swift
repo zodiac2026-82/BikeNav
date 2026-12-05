@@ -231,8 +231,9 @@ struct RouteElevationView: View {
                     .frame(maxWidth: .infinity, alignment: .trailing)
             }
         }
-        .padding(.horizontal, 16)
+        .padding(.horizontal, 17)
         .padding(.vertical, 4)
+        .frame(minHeight: 56)
         .background(.regularMaterial)
         .task {
             guard profile == nil else { return }
@@ -279,7 +280,7 @@ struct RouteElevationView: View {
             .font(.caption2.monospacedDigit())
             .foregroundStyle(.secondary)
         }
-        .frame(height: 43)
+        .frame(height: 48)
         .accessibilityElement(children: .ignore)
         .accessibilityLabel("Route elevation chart")
         .accessibilityValue("Scale from \(profile.minimum) to \(profile.maximum) metres")

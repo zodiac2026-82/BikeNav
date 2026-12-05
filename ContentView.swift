@@ -225,7 +225,13 @@ struct ContentView: View {
     @State private var startText = ""
     @State private var customStart: MKMapItem?
     @State private var showingFavourites = false
-    @State private var showingRoutingLogs = false
+    @ScaledMetric(relativeTo: .title2) private var turnInstructionSize: CGFloat = 25
+    @ScaledMetric(relativeTo: .title) private var rideMetricSize: CGFloat = 36
+    @ScaledMetric(relativeTo: .title) private var compactRideMetricSize: CGFloat = 24
+
+    private let plannerPadding: CGFloat = 17
+    private let planningMapControlSize: CGFloat = 39
+    private let navigationMapControlSize: CGFloat = 59
     @State private var showingSavedRoutes = false
     @State private var showingWaypoints = false
     @State private var namingRoute = false
@@ -439,9 +445,6 @@ struct ContentView: View {
             guard let field else { return }
             updateSuggestions(for: field)
         }
-        .sheet(isPresented: $showingRoutingLogs) {
-            RoutingDiagnosticsView()
-        }
         .onReceive(NotificationCenter.default.publisher(for: UIDevice.orientationDidChangeNotification)) { _ in
             if navigating { gps.updateHeadingOrientation() }
         }
@@ -472,7 +475,7 @@ struct ContentView: View {
                     } label: {
                         Image(systemName: rotateNavigationMap ? NavigationMap.arrow : "location.north")
                             .font(.title2)
-                            .padding(14)
+                            .frame(width: navigationMapControlSize, height: navigationMapControlSize)
                             .background(.regularMaterial, in: Circle())
                             .shadow(radius: 3)
                     }
@@ -498,7 +501,7 @@ struct ContentView: View {
                     } label: {
                         Image(systemName: "arrow.up.left.and.arrow.down.right")
                             .font(.body.weight(.semibold))
-                            .frame(width: 44, height: 44)
+                            .frame(width: planningMapControlSize, height: planningMapControlSize)
                             .background(.regularMaterial, in: Circle())
                     }
                     .accessibilityLabel("Fit full route")
@@ -511,8 +514,8 @@ struct ContentView: View {
                         centerOnUser()
                     } label: {
                         Image(systemName: NavigationMap.arrow)
-                            .font(.title2)
-                            .padding(14)
+                            .font(.body.weight(.semibold))
+                            .frame(width: planningMapControlSize, height: planningMapControlSize)
                             .background(.regularMaterial, in: Circle())
                             .shadow(radius: 3)
                     }
@@ -552,20 +555,14 @@ struct ContentView: View {
                         showingRideOptions = true
                     }
                 } label: {
-                    Image(systemName: "ellipsis.circle")
+                    Image(systemName: "gearshape.fill")
                         .font(.subheadline.weight(.semibold))
-                        .accessibilityLabel("Route planning options")
+                        .foregroundStyle(.white)
+                        .frame(width: 36, height: 36)
+                        .background(.blue, in: RoundedRectangle(cornerRadius: 10))
+                        .accessibilityLabel("Settings")
                 }
                 .disabled(calculating)
-
-                Button {
-                    focusedAddress = nil
-                    showingRoutingLogs = true
-                } label: {
-                    Image(systemName: "doc.text.magnifyingglass")
-                        .font(.subheadline.weight(.semibold))
-                }
-                .accessibilityLabel("OSM diagnostics")
             }
 
             addressInput(.start, text: $startText)
@@ -601,7 +598,7 @@ struct ContentView: View {
                     .foregroundStyle(.orange)
             }
         }
-        .padding(.horizontal, 16)
+        .padding(.horizontal, plannerPadding)
         .padding(.vertical, 6)
         .background(.regularMaterial)
     }
@@ -644,9 +641,7 @@ struct ContentView: View {
                     .font(.subheadline.weight(.semibold))
                 }
         }
-        .buttonStyle(.borderedProminent)
-        .tint(.secondary)
-        .controlSize(.small)
+        .buttonStyle(PlanningPillStyle(foreground: .primary, background: .secondary.opacity(0.16)))
         .accessibilityLabel(waypoints.count == 1 ? "1 waypoint" : "\(waypoints.count) waypoints")
         .accessibilityHint("Open the waypoint list to search or reorder stops")
     }
@@ -668,7 +663,6 @@ struct ContentView: View {
             Text("Preview route")
         }
         .font(.subheadline.weight(.semibold))
-        .padding(.horizontal, 8)
     }
 
     private var previewRouteButton: some View {
@@ -681,13 +675,11 @@ struct ContentView: View {
                     Text(routeProgress)
                 }
                 .font(.subheadline.weight(.semibold))
-                .padding(.horizontal, 8)
             } else {
                 previewActionLabel
             }
         }
-        .buttonStyle(.borderedProminent)
-        .controlSize(.small)
+        .buttonStyle(PlanningPillStyle(foreground: .white, background: .accentColor))
         .disabled(calculating || destinationText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
     }
 
@@ -772,7 +764,7 @@ struct ContentView: View {
                 .foregroundStyle(.secondary)
                 .accessibilityHidden(true)
 
-            VStack(alignment: .leading, spacing: 2) {
+            VStack(alignment: .leading, spacing: 0) {
                 Text(field.label)
                     .font(.caption)
                     .foregroundStyle(.secondary)
@@ -798,6 +790,7 @@ struct ContentView: View {
                         }
                     }
             }
+            .font(.subheadline)
 
             if !text.wrappedValue.isEmpty {
                 Button {
@@ -818,7 +811,8 @@ struct ContentView: View {
         }
         .disabled(calculating)
         .padding(.horizontal, 12)
-        .padding(.vertical, 6)
+        .padding(.vertical, 2)
+        .frame(minHeight: 36)
         .background(Color.gray.opacity(0.12), in: RoundedRectangle(cornerRadius: 10))
     }
 
@@ -1059,13 +1053,12 @@ struct ContentView: View {
             } label: {
                 Label("Start navigation", systemImage: "location.fill")
                     .fontWeight(.semibold)
-                    .frame(maxWidth: .infinity, minHeight: 32)
+                    .frame(maxWidth: .infinity)
             }
-            .buttonStyle(.borderedProminent)
-            .tint(.green)
+            .buttonStyle(PlanningPillStyle(foreground: .white, background: .green, minimumHeight: 35))
             .disabled(!canStartRide || calculating || arrived)
         }
-        .padding(.horizontal, 16)
+        .padding(.horizontal, plannerPadding)
         .padding(.bottom, 3)
         .background(.regularMaterial)
     }
@@ -1081,8 +1074,7 @@ struct ContentView: View {
             showingRouteDetails = true
         }
         .font(.subheadline.weight(.semibold))
-        .buttonStyle(.bordered)
-        .controlSize(.small)
+        .buttonStyle(PlanningPillStyle(foreground: .accentColor, background: .accentColor.opacity(0.12)))
         .fixedSize(horizontal: true, vertical: false)
     }
 
@@ -1380,7 +1372,7 @@ struct ContentView: View {
 
                 VStack(alignment: .leading, spacing: 5) {
                     Text(currentInstruction)
-                        .font(.title2.bold())
+                        .font(.system(size: turnInstructionSize, weight: .bold))
                     if !steps.isEmpty {
                         Text("\(formatDistance(distanceToStep)) to step end")
                             .font(.headline)
@@ -1417,7 +1409,7 @@ struct ContentView: View {
         .frame(maxWidth: .infinity, alignment: .leading)
         .padding()
         .foregroundStyle(.white)
-        .background(Color.green.opacity(0.9))
+        .background(Color(red: 34.0 / 255, green: 90.0 / 255, blue: 195.0 / 255))
     }
 
 
@@ -1428,7 +1420,7 @@ struct ContentView: View {
         let distance = (route?.distance ?? 0) * fraction
         let seconds = (route?.expectedTravelTime ?? 0) * fraction
 
-        return VStack(alignment: .leading, spacing: 8) {
+        return VStack(alignment: .leading, spacing: 11) {
             if rerouteTask != nil {
                 HStack(spacing: 8) {
                     ProgressView()
@@ -1444,7 +1436,7 @@ struct ContentView: View {
 
             TimelineView(.periodic(from: .now, by: 30)) { context in
                 let arrival = context.date.addingTimeInterval(seconds).formatted(date: .omitted, time: .shortened)
-                Grid(alignment: .leading, horizontalSpacing: 14, verticalSpacing: 7) {
+                Grid(alignment: .leading, horizontalSpacing: 11, verticalSpacing: 11) {
                     if verticalSizeClass == .compact {
                         GridRow {
                             rideMetric(String(format: "%.1f", gps.speed), label: "Speed · km/h")
@@ -1465,14 +1457,15 @@ struct ContentView: View {
                 }
             }
         }
-        .padding()
+        .padding(25)
         .background(.regularMaterial)
     }
 
     private func rideMetric(_ value: String, label: String) -> some View {
         VStack(alignment: .leading, spacing: 3) {
             Text(value)
-                .font(.title.bold())
+                .font(.system(size: verticalSizeClass == .compact ? compactRideMetricSize : rideMetricSize,
+                              weight: .bold))
                 .monospacedDigit()
                 .lineLimit(1)
                 .minimumScaleFactor(0.6)
@@ -1998,6 +1991,25 @@ struct ContentView: View {
         }
 
         return "\(Int(distance)) m"
+    }
+}
+
+private struct PlanningPillStyle: ButtonStyle {
+    @Environment(\.isEnabled) private var isEnabled
+
+    let foreground: Color
+    let background: Color
+    var minimumHeight: CGFloat = 26
+
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .padding(.horizontal, 12)
+            .padding(.vertical, 2)
+            .frame(minHeight: minimumHeight)
+            .foregroundStyle(foreground)
+            .background(background, in: Capsule())
+            .contentShape(Capsule())
+            .opacity(isEnabled ? (configuration.isPressed ? 0.75 : 1) : 0.5)
     }
 }
 
