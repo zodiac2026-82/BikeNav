@@ -228,9 +228,19 @@ struct ContentView: View {
     @State private var showingRoutingLogs = false
     @State private var showingSavedRoutes = false
     @State private var showingWaypoints = false
-    @State private var waypointToDelete: RideWaypoint?
+    private enum PlannerAlert {
+        case saveRoute, deleteWaypoint(RideWaypoint)
+
+        var title: String {
+            switch self {
+            case .saveRoute: "Save route"
+            case .deleteWaypoint: "Delete waypoint?"
+            }
+        }
+    }
+
+    @State private var plannerAlert: PlannerAlert?
     @State private var showingRideOptions = false
-    @State private var namingRoute = false
     @State private var routeName = ""
     @State private var savedRoutes = SavedRideRoute.load()
     @State private var waypoints: [RideWaypoint] = []
@@ -330,12 +340,6 @@ struct ContentView: View {
                 destinationText = pin.name
             }
         }
-        .alert("Delete waypoint?", isPresented: deletingWaypoint, presenting: waypointToDelete) { waypoint in
-            Button("OK", role: .destructive) { deleteWaypoint(waypoint) }
-            Button("Cancel", role: .cancel) { waypointToDelete = nil }
-        } message: { waypoint in
-            Text(waypoint.name)
-        }
         .sheet(isPresented: $showingRideOptions) {
             RideOptionsView(profile: $preferredOSMProfile, preferGentlerClimbs: $preferGentlerClimbs,
                             eBike: $eBikeMode, cruisingSpeed: $eBikeCruisingSpeed, useOSM: useOSMRouting)
@@ -343,10 +347,17 @@ struct ContentView: View {
         .onChange(of: showingRideOptions) { wasShowing, isShowing in
             if wasShowing && !isShowing { refreshPreview() }
         }
-        .alert("Save route", isPresented: $namingRoute) {
-            TextField("Route name", text: $routeName)
-            Button("Save") { saveCurrentRoute() }
+        .alert(plannerAlert?.title ?? "", isPresented: showingPlannerAlert, presenting: plannerAlert) { alert in
+            switch alert {
+            case .saveRoute:
+                TextField("Route name", text: $routeName)
+                Button("Save") { saveCurrentRoute() }
+            case .deleteWaypoint(let waypoint):
+                Button("OK", role: .destructive) { deleteWaypoint(waypoint) }
+            }
             Button("Cancel", role: .cancel) {}
+        } message: { alert in
+            if case .deleteWaypoint(let waypoint) = alert { Text(waypoint.name) }
         }
     }
 
@@ -621,32 +632,40 @@ struct ContentView: View {
         }
     }
 
+    @ViewBuilder
     private var plannerSummary: some View {
-        ViewThatFits(in: .horizontal) {
-            HStack(spacing: 10) {
-                waypointCountButton
-                ridePreferenceBadges
+        if !waypoints.isEmpty || eBikeMode || preferGentlerClimbs {
+            ViewThatFits(in: .horizontal) {
+                HStack(spacing: 10) {
+                    if !waypoints.isEmpty { waypointCountButton }
+                    ridePreferenceBadges
+                }
+                VStack(alignment: .leading, spacing: 4) {
+                    if !waypoints.isEmpty { waypointCountButton }
+                    ridePreferenceBadges
+                }
             }
-            VStack(alignment: .leading, spacing: 4) {
-                waypointCountButton
-                ridePreferenceBadges
-            }
+            .disabled(calculating)
         }
-        .disabled(calculating)
     }
 
     private var waypointCountButton: some View {
         Button(action: editWaypoints) {
-            HStack(spacing: 7) {
-                Label(waypoints.count == 1 ? "1 waypoint" : "\(waypoints.count) waypoints", systemImage: "mappin")
-                Image(systemName: "chevron.right")
-                    .font(.caption2.weight(.semibold))
-                    .accessibilityHidden(true)
-            }
-            .font(.subheadline.weight(.semibold))
-            .frame(minHeight: 30)
+            previewActionLabel.hidden().accessibilityHidden(true)
+                .overlay {
+                    HStack(spacing: 6) {
+                        Image(systemName: "mappin")
+                        Text(waypoints.count == 1 ? "1 waypoint" : "\(waypoints.count) waypoints")
+                            .lineLimit(1)
+                            .minimumScaleFactor(0.75)
+                    }
+                    .font(.subheadline.weight(.semibold))
+                }
         }
-        .buttonStyle(.bordered)
+        .buttonStyle(.borderedProminent)
+        .tint(.secondary)
+        .controlSize(.small)
+        .accessibilityLabel(waypoints.count == 1 ? "1 waypoint" : "\(waypoints.count) waypoints")
         .accessibilityHint("Open the waypoint list to search or reorder stops")
     }
 
@@ -661,20 +680,29 @@ struct ContentView: View {
         }
     }
 
+    private var previewActionLabel: some View {
+        HStack(spacing: 6) {
+            Image(systemName: "bicycle")
+            Text("Preview route")
+        }
+        .font(.subheadline.weight(.semibold))
+        .padding(.horizontal, 8)
+    }
+
     private var previewRouteButton: some View {
         Button {
             Task { await calculateRoute() }
         } label: {
-            HStack(spacing: 6) {
-                if calculating {
+            if calculating {
+                HStack(spacing: 6) {
                     ProgressView().tint(.white)
-                } else {
-                    Image(systemName: "bicycle")
+                    Text(routeProgress)
                 }
-                Text(calculating ? routeProgress : "Preview route")
+                .font(.subheadline.weight(.semibold))
+                .padding(.horizontal, 8)
+            } else {
+                previewActionLabel
             }
-            .font(.subheadline.weight(.semibold))
-            .padding(.horizontal, 8)
         }
         .buttonStyle(.borderedProminent)
         .controlSize(.small)
@@ -986,7 +1014,7 @@ struct ContentView: View {
                 Spacer()
                 Button {
                     routeName = destination?.name ?? "Bike ride"
-                    namingRoute = true
+                    plannerAlert = .saveRoute
                 } label: {
                     Image(systemName: "bookmark")
                         .font(.title3)
@@ -1289,26 +1317,28 @@ struct ContentView: View {
         selectRoute(restored)
     }
 
-    private var deletingWaypoint: Binding<Bool> {
-        Binding(get: { waypointToDelete != nil }, set: { if !$0 { waypointToDelete = nil } })
+    private var showingPlannerAlert: Binding<Bool> {
+        Binding(get: { plannerAlert != nil }, set: { if !$0 { plannerAlert = nil } })
     }
 
     private func handleMapLongPress(_ press: RouteOverviewMap.WaypointPress) {
-        guard !calculating, !navigating, waypointToDelete == nil else { return }
+        guard !navigating, plannerAlert == nil else { return }
         switch press {
         case .add(let coordinate):
-            guard CLLocationCoordinate2DIsValid(coordinate) else { return }
+            guard !calculating, CLLocationCoordinate2DIsValid(coordinate) else { return }
             let names = Set(waypoints.map(\.name))
             let number = (1...(waypoints.count + 1)).first { !names.contains("Waypoint \($0)") } ?? 1
             waypoints.append(RideWaypoint(name: "Waypoint \(number)", point: RoutePoint(coordinate)))
             refreshAfterWaypointEdit()
         case .delete(let id):
-            waypointToDelete = waypoints.first { $0.id == id }
+            if let waypoint = waypoints.first(where: { $0.id == id }) {
+                plannerAlert = .deleteWaypoint(waypoint)
+            }
         }
     }
 
     private func deleteWaypoint(_ waypoint: RideWaypoint) {
-        waypointToDelete = nil
+        plannerAlert = nil
         guard let index = waypoints.firstIndex(where: { $0.id == waypoint.id }) else { return }
         waypoints.remove(at: index)
         refreshAfterWaypointEdit()
@@ -1510,6 +1540,7 @@ struct ContentView: View {
         let query = destinationText.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !calculating, resolvedDestination != nil || completion != nil || !query.isEmpty else { return }
 
+        let requestedWaypoints = waypoints
         calculating = true
         routeProgress = "Calculating..."
         focusedAddress = nil
@@ -1519,7 +1550,13 @@ struct ContentView: View {
             destinationText = addressText(for: completion)
         }
         clearRoute()
-        defer { calculating = false }
+        defer {
+            calculating = false
+            if requestedWaypoints != waypoints {
+                let target = destination ?? resolvedDestination
+                Task { await calculateRoute(resolvedDestination: target) }
+            }
+        }
 
         var startCoordinate = gps.location?.coordinate ?? demoStart
         demoRoute = !hasCustomStart && gps.location == nil
@@ -1552,16 +1589,20 @@ struct ContentView: View {
         do {
             destination = target
 
-            routeOptions = try await cyclingRoutes(
-                from: startCoordinate, to: target, via: waypoints, usingOSM: useOSMRouting, showingProgress: true
+            guard requestedWaypoints == waypoints else { return }
+            let options = try await cyclingRoutes(
+                from: startCoordinate, to: target, via: requestedWaypoints, usingOSM: useOSMRouting, showingProgress: true
             )
-            guard !routeOptions.isEmpty else {
+            guard requestedWaypoints == waypoints else { return }
+            guard !options.isEmpty else {
                 errorMessage = "No cycling route available."
                 return
             }
+            let ranked = await preferGentlerOptions(options)
+            guard requestedWaypoints == waypoints else { return }
             previewStartCoordinate = startCoordinate
-            routeWaypointPlan = waypoints
-            routeOptions = await preferGentlerOptions(routeOptions)
+            routeWaypointPlan = requestedWaypoints
+            routeOptions = ranked
             selectedRouteIndex = preferredRouteIndex(in: routeOptions)
             selectRoute(routeOptions[selectedRouteIndex])
 
@@ -2015,6 +2056,7 @@ private struct RouteOverviewMap: UIViewRepresentable {
         overview.map.delegate = context.coordinator
         let longPress = UILongPressGestureRecognizer(target: context.coordinator,
                                                      action: #selector(Coordinator.handleLongPress(_:)))
+        longPress.delegate = context.coordinator
         overview.map.addGestureRecognizer(longPress)
         return overview
     }
@@ -2162,8 +2204,32 @@ private struct RouteOverviewMap: UIViewRepresentable {
         }
     }
 
-    final class Coordinator: NSObject, MKMapViewDelegate {
+    final class Coordinator: NSObject, MKMapViewDelegate, UIGestureRecognizerDelegate {
         var onLongPress: ((WaypointPress) -> Void)?
+
+        // Give a press on a marker to its own recognizer so map hit-testing
+        // and MapKit's annotation selection cannot swallow the delete action.
+        func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer, shouldReceive touch: UITouch) -> Bool {
+            guard gestureRecognizer.view is MKMapView else { return true }
+            var view = touch.view
+            while let current = view, !(current is MKMapView) {
+                if let marker = current as? MKAnnotationView,
+                   let endpoint = marker.annotation as? Endpoint,
+                   endpoint.waypointID != nil {
+                    return false
+                }
+                view = current.superview
+            }
+            return true
+        }
+
+        @objc func handleMarkerLongPress(_ gesture: UILongPressGestureRecognizer) {
+            guard gesture.state == .began,
+                  let marker = gesture.view as? MKAnnotationView,
+                  let endpoint = marker.annotation as? Endpoint,
+                  let id = endpoint.waypointID else { return }
+            onLongPress?(.delete(id))
+        }
 
         @objc func handleLongPress(_ gesture: UILongPressGestureRecognizer) {
             guard gesture.state == .began, let map = gesture.view as? MKMapView else { return }
@@ -2175,9 +2241,9 @@ private struct RouteOverviewMap: UIViewRepresentable {
                 guard rect.contains(location) else { return nil }
                 return (endpoint, hypot(rect.midX - location.x, rect.midY - location.y))
             }
-            if let pin = hits.min(by: { $0.1 < $1.1 })?.0 {
-                if let id = pin.waypointID { onLongPress?(.delete(id)) }
-            } else {
+            if let id = hits.filter({ $0.0.waypointID != nil }).min(by: { $0.1 < $1.1 })?.0.waypointID {
+                onLongPress?(.delete(id))
+            } else if hits.isEmpty {
                 onLongPress?(.add(map.convert(location, toCoordinateFrom: map)))
             }
         }
@@ -2194,9 +2260,19 @@ private struct RouteOverviewMap: UIViewRepresentable {
 
         func mapView(_ mapView: MKMapView, viewFor annotation: MKAnnotation) -> MKAnnotationView? {
             guard let endpoint = annotation as? Endpoint else { return nil }
-            let identifier = "RouteEndpoint"
-            let marker = (mapView.dequeueReusableAnnotationView(withIdentifier: identifier) as? MKMarkerAnnotationView)
-                ?? MKMarkerAnnotationView(annotation: endpoint, reuseIdentifier: identifier)
+            let identifier = endpoint.waypointID == nil ? "RouteEndpoint" : "RouteWaypoint"
+            let marker: MKMarkerAnnotationView
+            if let reused = mapView.dequeueReusableAnnotationView(withIdentifier: identifier) as? MKMarkerAnnotationView {
+                marker = reused
+            } else {
+                marker = MKMarkerAnnotationView(annotation: endpoint, reuseIdentifier: identifier)
+                if endpoint.waypointID != nil {
+                    marker.isUserInteractionEnabled = true
+                    let longPress = UILongPressGestureRecognizer(target: self,
+                                                                 action: #selector(handleMarkerLongPress(_:)))
+                    marker.addGestureRecognizer(longPress)
+                }
+            }
             marker.annotation = endpoint
             marker.markerTintColor = endpoint.stop != nil ? .systemOrange : (endpoint.isStart ? .systemGreen : .systemRed)
             marker.glyphImage = endpoint.stop == nil ? UIImage(systemName: endpoint.isStart ? "bicycle" : "flag.fill") : nil
