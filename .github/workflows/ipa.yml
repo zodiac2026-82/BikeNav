@@ -81,7 +81,8 @@ jobs:
             fi
           done
           cp "$work/valhalla-mobile/src/valhalla/third_party/libosmium/LICENSE" NativeValhalla/upstream-licenses/libosmium.txt
-          cp "$work/valhalla-mobile/src/valhalla/third_party/protozero/LICENSE" NativeValhalla/upstream-licenses/protozero.txt
+          cp "$work/valhalla-mobile/src/valhalla/third_party/protozero/LICENSE.md" NativeValhalla/upstream-licenses/protozero.txt
+          cp "$work/valhalla-mobile/src/valhalla/third_party/protozero/LICENSE.from_folly" NativeValhalla/upstream-licenses/protozero-folly.txt
 
       - uses: actions/cache/save@v4
         if: steps.native.outputs.cache-hit != 'true'
