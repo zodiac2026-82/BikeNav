@@ -1090,76 +1090,25 @@ struct ContentView: View {
                 Section {
                     ForEach(options.indices, id: \.self) { index in
                         let option = options[index]
-                        let isSelected = index == selectedRouteIndex
+                        let terrain = routeTerrain[option.id]
+                        let ascent = terrain.map { roundedAscent($0.ascent) }
+                        let strengths = [
+                            quickest[index] == quickestTime ? "Fastest estimate" : nil,
+                            shortest[index] == shortestDistance ? "Shortest" : nil,
+                            ascent != nil && ascent == lowestAscent ? "Least climbing" : nil
+                        ].compactMap { $0 }
                         Button {
                             selectedRouteIndex = index
                             selectRoute(option)
                             showingRouteDetails = false
                         } label: {
-                            HStack(spacing: 12) {
-                                VStack(alignment: .leading, spacing: 5) {
-                                    Text(option.profiles.isEmpty
-                                         ? (index == 0 ? "Primary route" : "Alternative \(index)")
-                                         : option.profiles.map(\.rawValue).joined(separator: " / "))
-                                        .font(.headline)
-
-                                    if !option.name.isEmpty {
-                                        Text(option.usesOpenStreetMap ? "Via \(option.name)" : option.name)
-                                            .lineLimit(2)
-                                    }
-
-                                    let terrain = routeTerrain[option.id]
-                                    let ascent = terrain.map { roundedAscent($0.ascent) }
-                                    Text(routeMetrics(option, ascent: ascent))
-                                        .monospacedDigit()
-                                    if let grade = terrain?.steepest {
-                                        Text("Steepest climb \(grade.formatted(.number.precision(.fractionLength(1))))%")
-                                            .font(.caption)
-                                    }
-                                    if let surface = routeSurfaces[option.id] ?? option.surface {
-                                        Text(surfaceSummary(surface))
-                                            .font(.caption)
-                                            .foregroundStyle(.secondary)
-                                    }
-
-                                    let strengths = [
-                                        quickest[index] == quickestTime ? "Fastest estimate" : nil,
-                                        shortest[index] == shortestDistance ? "Shortest" : nil,
-                                        ascent != nil && ascent == lowestAscent ? "Least climbing" : nil
-                                    ].compactMap { $0 }
-                                    if !strengths.isEmpty {
-                                        Text(strengths.joined(separator: " · "))
-                                            .font(.caption.weight(.semibold))
-                                            .foregroundStyle(.blue)
-                                    }
-
-                                    if index > 0, let primary,
-                                       let difference = routeDifference(option, relativeTo: primary) {
-                                        Text(difference)
-                                            .font(.caption)
-                                            .foregroundStyle(.secondary)
-                                    }
-
-                                    if let hasHighways = option.hasHighways {
-                                        Text(hasHighways ? "Includes highways" : "No highways reported")
-                                    }
-
-                                    ForEach(Array(option.advisoryNotices.enumerated()), id: \.offset) { _, notice in
-                                        Label(notice, systemImage: "exclamationmark.triangle")
-                                    }
-                                }
-                                .frame(maxWidth: .infinity, alignment: .leading)
-
-                                RouteThumbnail(polyline: option.polyline, bounds: thumbnailBounds, snapshot: snapshot)
-                            }
-                            .font(.subheadline)
-                            .foregroundStyle(.primary)
-                            .padding(.vertical, 8)
-                            .contentShape(Rectangle())
+                            routeChoiceLabel(option, index: index, primary: primary, strengths: strengths,
+                                             thumbnailBounds: thumbnailBounds, snapshot: snapshot)
                         }
                         .buttonStyle(.plain)
-                        .listRowBackground(isSelected ? Color(red: 0.51, green: 0.80, blue: 1).opacity(0.35) : nil)
-                        .accessibilityAddTraits(isSelected ? .isSelected : [])
+                        .listRowBackground(index == selectedRouteIndex
+                                           ? Color(red: 0.51, green: 0.80, blue: 1).opacity(0.35) : nil)
+                        .accessibilityAddTraits(index == selectedRouteIndex ? .isSelected : [])
                     }
                 } footer: {
                     if primary?.usesOpenStreetMap == true, options.count > 1 || (primary?.profiles.count ?? 0) > 1 {
@@ -1191,6 +1140,65 @@ struct ContentView: View {
         }
     }
 
+
+    private func routeChoiceLabel(_ option: BikeRoute, index: Int, primary: BikeRoute?, strengths: [String],
+                                  thumbnailBounds: MKMapRect, snapshot: MKMapSnapshotter.Snapshot?) -> some View {
+        HStack(spacing: 12) {
+            VStack(alignment: .leading, spacing: 5) {
+                Text(option.profiles.isEmpty
+                     ? (index == 0 ? "Primary route" : "Alternative \(index)")
+                     : option.profiles.map(\.rawValue).joined(separator: " / "))
+                    .font(.headline)
+
+                if !option.name.isEmpty {
+                    Text(option.usesOpenStreetMap ? "Via \(option.name)" : option.name)
+                        .lineLimit(2)
+                }
+
+                let terrain = routeTerrain[option.id]
+                let ascent = terrain.map { roundedAscent($0.ascent) }
+                Text(routeMetrics(option, ascent: ascent))
+                    .monospacedDigit()
+                if let grade = terrain?.steepest {
+                    Text("Steepest climb \(grade.formatted(.number.precision(.fractionLength(1))))%")
+                        .font(.caption)
+                }
+                if let surface = routeSurfaces[option.id] ?? option.surface {
+                    Text(surfaceSummary(surface))
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+
+                if !strengths.isEmpty {
+                    Text(strengths.joined(separator: " · "))
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.blue)
+                }
+
+                if index > 0, let primary,
+                   let difference = routeDifference(option, relativeTo: primary) {
+                    Text(difference)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+
+                if let hasHighways = option.hasHighways {
+                    Text(hasHighways ? "Includes highways" : "No highways reported")
+                }
+
+                ForEach(Array(option.advisoryNotices.enumerated()), id: \.offset) { _, notice in
+                    Label(notice, systemImage: "exclamationmark.triangle")
+                }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+
+            RouteThumbnail(polyline: option.polyline, bounds: thumbnailBounds, snapshot: snapshot)
+        }
+        .font(.subheadline)
+        .foregroundStyle(.primary)
+        .padding(.vertical, 8)
+        .contentShape(Rectangle())
+    }
 
     private func loadComparison(for options: [BikeRoute]) async {
         let current = Set(options.map(\.id))
