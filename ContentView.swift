@@ -1119,7 +1119,10 @@ struct ContentView: View {
                 }
             }
             .task(id: options.map(\.id)) {
-                await loadComparison(for: options)
+                await loadTerrain(for: options)
+            }
+            .task(id: options.map(\.id)) {
+                await loadSurfaces(for: options)
             }
             .task(id: thumbnailRouteID) {
                 guard let thumbnailRouteID, routeThumbnailMap?.routeID != thumbnailRouteID else { return }
@@ -1200,16 +1203,23 @@ struct ContentView: View {
         .contentShape(Rectangle())
     }
 
-    private func loadComparison(for options: [BikeRoute]) async {
+    private func loadTerrain(for options: [BikeRoute]) async {
         let current = Set(options.map(\.id))
         routeTerrain = routeTerrain.filter { current.contains($0.key) }
-        routeSurfaces = routeSurfaces.filter { current.contains($0.key) }
         for option in options {
             guard !Task.isCancelled else { return }
             if routeTerrain[option.id] == nil,
                let terrain = try? await RouteElevationView.terrain(for: option), !Task.isCancelled {
                 routeTerrain[option.id] = terrain
             }
+        }
+    }
+
+    private func loadSurfaces(for options: [BikeRoute]) async {
+        let current = Set(options.map(\.id))
+        routeSurfaces = routeSurfaces.filter { current.contains($0.key) }
+        for option in options {
+            guard !Task.isCancelled else { return }
             if option.usesOpenStreetMap, routeSurfaces[option.id] == nil,
                let surface = try? await osmRouter.surface(for: option), !Task.isCancelled {
                 routeSurfaces[option.id] = surface
