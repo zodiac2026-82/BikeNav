@@ -20,6 +20,11 @@ jobs:
           swiftc OffRouteDetector.swift Tests/OffRouteDetectorTests.swift -o "$RUNNER_TEMP/reroute-test"
           "$RUNNER_TEMP/reroute-test"
 
+      - name: Check voice cue timing
+        run: |
+          swiftc TurnCueProgress.swift Tests/TurnCueProgressTests.swift -o "$RUNNER_TEMP/turn-cue-test"
+          "$RUNNER_TEMP/turn-cue-test"
+
       - name: Check Geofabrik region selection
         run: |
           swiftc GeofabrikExtract.swift Tests/GeofabrikExtractTests.swift -o "$RUNNER_TEMP/geofabrik-test"
@@ -131,6 +136,10 @@ jobs:
           test -x "$app/BikeNav"
           test -f "$app/Frameworks/BikeNavValhalla.framework/BikeNavValhalla"
           test -s "$app/valhalla-default.json"
+          test -x "$app/PlugIns/BikeNavRideWidget.appex/BikeNavRideWidget"
+          test "$(/usr/libexec/PlistBuddy -c 'Print NSSupportsLiveActivities' "$app/Info.plist")" = true
+          /usr/libexec/PlistBuddy -c 'Print UIBackgroundModes' "$app/Info.plist" | grep -w location
+          /usr/libexec/PlistBuddy -c 'Print UIBackgroundModes' "$app/Info.plist" | grep -w audio
           staging="$(mktemp -d)"
           mkdir -p "$staging/Payload" dist
           ditto "$app" "$staging/Payload/BikeNav.app"

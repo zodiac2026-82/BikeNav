@@ -70,6 +70,17 @@ final class LocationManager: NSObject,
         status = error.localizedDescription
     }
 
+    func setRideTracking(_ enabled: Bool) {
+        manager.allowsBackgroundLocationUpdates = enabled
+        manager.showsBackgroundLocationIndicator = enabled
+        if enabled {
+            manager.pausesLocationUpdatesAutomatically = false
+            manager.startUpdatingLocation()
+        } else {
+            manager.pausesLocationUpdatesAutomatically = true
+        }
+    }
+
     func setHeadingUpdates(_ enabled: Bool) {
         if enabled && CLLocationManager.headingAvailable() {
             manager.headingFilter = 1
@@ -264,6 +275,9 @@ struct ContentView: View {
     @State private var currentStep = 0
 
     @State private var navigating = false
+    @StateObject private var guidance = RideGuidance()
+    @State private var turnCue = TurnCueProgress()
+    @AppStorage("muteRideDirections") private var muteRideDirections = false
     @AppStorage("rotateNavigationMap") private var rotateNavigationMap = true
     @State private var rideProgress: RideProgress?
     @State private var offRoute = OffRouteDetector()
@@ -396,11 +410,14 @@ struct ContentView: View {
         }
         .onChange(of: navigating) { _, active in
             gps.setHeadingUpdates(active)
+            gps.setRideTracking(active)
             UIApplication.shared.isIdleTimerDisabled = active
         }
         .onDisappear {
             cancelReroute()
             gps.setHeadingUpdates(false)
+            gps.setRideTracking(false)
+            if navigating { guidance.finish() }
             UIApplication.shared.isIdleTimerDisabled = false
         }
     }
@@ -1097,9 +1114,17 @@ struct ContentView: View {
         VStack(alignment: .leading, spacing: 8) {
 
             HStack(alignment: .top, spacing: 10) {
-                Image(systemName: "location.north.line")
-                    .font(.system(size: 32))
-                    .accessibilityHidden(true)
+                Button {
+                    muteRideDirections.toggle()
+                    guidance.setMuted(muteRideDirections)
+                } label: {
+                    Image(systemName: muteRideDirections ? "speaker.slash.fill" : "speaker.wave.2.fill")
+                        .font(.title3.weight(.semibold))
+                        .frame(width: 44, height: 44)
+                        .background(.black.opacity(0.24), in: Circle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel(muteRideDirections ? "Unmute directions" : "Mute directions")
 
                 VStack(alignment: .leading, spacing: 5) {
                     Text(currentInstruction)
@@ -1368,7 +1393,9 @@ struct ContentView: View {
         rideProgress = RideProgress(polyline: route.polyline)
         offRoute = OffRouteDetector()
         rerouteMessage = nil
+        turnCue = TurnCueProgress()
         navigating = true
+        guidance.start(muted: muteRideDirections, instruction: currentInstruction)
 
         updateNavigation(location)
     }
@@ -1438,6 +1465,34 @@ struct ContentView: View {
         if let distanceFromRoute {
             checkForReroute(from: location, distance: distanceFromRoute)
         }
+        guard rerouteTask == nil,
+              abs(Date().timeIntervalSince(location.timestamp)) <= 15,
+              (0...35).contains(location.horizontalAccuracy) else { return }
+        if let distanceFromRoute, distanceFromRoute > 45 {
+            guidance.publish(instruction: rerouteMessage ?? "Return to the route",
+                             distance: nil, symbol: "exclamationmark.triangle")
+        } else {
+            updateGuidance()
+        }
+    }
+
+    private func updateGuidance() {
+        let upcoming = currentStep + 1
+        if steps.indices.contains(upcoming) {
+            let distance = max(25, Int((distanceToStep / 25).rounded()) * 25)
+            guidance.publish(instruction: steps[upcoming].instructions,
+                             distance: "In \(formatDistance(Double(distance)))")
+        } else {
+            guidance.publish(instruction: currentInstruction, distance: nil)
+        }
+        switch turnCue.next(current: currentStep, count: steps.count, distance: distanceToStep) {
+        case let .approaching(step, metres):
+            guidance.speak("In \(metres) metres, \(steps[step].instructions)")
+        case let .turn(step):
+            guidance.speak(steps[step].instructions)
+        case nil:
+            break
+        }
     }
 
     private func checkForReroute(from location: CLLocation, distance: Double) {
@@ -1451,6 +1506,7 @@ struct ContentView: View {
         guard needsReroute else { return }
 
         rerouteMessage = nil
+        guidance.publish(instruction: "Recalculating route…", distance: nil, symbol: "arrow.clockwise")
         rerouteTask = Task {
             defer {
                 if !Task.isCancelled { rerouteTask = nil }
@@ -1462,6 +1518,8 @@ struct ContentView: View {
                 let index = preferredRouteIndex(in: options)
                 guard options.indices.contains(index) else {
                     rerouteMessage = "Couldn’t find a new route. Retrying if you remain off route."
+                    guidance.publish(instruction: "Couldn’t find a new route", distance: nil,
+                                     symbol: "exclamationmark.triangle")
                     return
                 }
 
@@ -1474,12 +1532,17 @@ struct ContentView: View {
                 currentStep = 0
                 distanceToStep = 0
                 rideProgress = RideProgress(polyline: replacement.polyline)
+                turnCue = TurnCueProgress()
+                guidance.speak("New route. \(currentInstruction)")
+                guidance.publish(instruction: currentInstruction, distance: nil)
                 if let latest = gps.location {
                     updateNavigation(latest)
                 }
             } catch {
                 guard !Task.isCancelled, navigating else { return }
                 rerouteMessage = "Couldn’t update the route. Retrying if you remain off route."
+                guidance.publish(instruction: "Couldn’t update the route", distance: nil,
+                                 symbol: "exclamationmark.triangle")
             }
         }
     }
@@ -1520,6 +1583,7 @@ struct ContentView: View {
     private func stopNavigation() {
 
         cancelReroute()
+        guidance.finish(arrived: arrived)
         navigating = false
         previewFitRequest += 1
     }
