@@ -97,9 +97,91 @@ jobs:
         run: |
           binary=NativeValhalla/BikeNavValhalla.framework/BikeNavValhalla
           test -f "$binary"
-          xcrun lipo -verify_arch arm64 "$binary"
+          xcrun lipo -archs "$binary" | grep -w arm64
           xcrun otool -D "$binary" | grep -F '@rpath/BikeNavValhalla.framework/BikeNavValhalla'
-          xcrun nm -gU "$binary" | grep -E ' _bikenav_(build|route)_graph$'
+          xcrun nm -gU "$binary" > "$RUNNER_TEMP/bikenav-valhalla-symbols.txt"
+          grep -E ' _bikenav_build_graph
+          test -s NativeValhalla/valhalla-default.json
+
+      - name: Generate Xcode project
+        run: |
+          xcodebuild -version
+          mkdir -p VendorLicenses
+          cp -R NativeValhalla/upstream-licenses/. VendorLicenses/
+          curl -fsSL --retry 3 https://raw.githubusercontent.com/Rallista/valhalla-mobile/0.6.6/LICENSE.md -o VendorLicenses/Valhalla-Mobile.txt
+          curl -fsSL --retry 3 https://raw.githubusercontent.com/valhalla/valhalla/3.9.2/LICENSE.md -o VendorLicenses/Valhalla.txt
+          xcodegen generate
+
+      - name: Build unsigned iOS app
+        run: |
+          xcodebuild build \
+            -project BikeNav.xcodeproj \
+            -scheme BikeNav \
+            -configuration Release \
+            -destination 'generic/platform=iOS' \
+            -derivedDataPath "$RUNNER_TEMP/BikeNavBuild" \
+            CODE_SIGNING_ALLOWED=NO
+
+      - name: Package IPA for Sideloadly
+        run: |
+          app="$RUNNER_TEMP/BikeNavBuild/Build/Products/Release-iphoneos/BikeNav.app"
+          test -f "$app/Info.plist"
+          test -x "$app/BikeNav"
+          test -f "$app/Frameworks/BikeNavValhalla.framework/BikeNavValhalla"
+          test -s "$app/valhalla-default.json"
+          staging="$(mktemp -d)"
+          mkdir -p "$staging/Payload" dist
+          ditto "$app" "$staging/Payload/BikeNav.app"
+          (cd "$staging" && /usr/bin/zip -qr "$GITHUB_WORKSPACE/dist/BikeNav.ipa" Payload)
+          unzip -t dist/BikeNav.ipa
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: BikeNav-unsigned
+          path: dist/BikeNav.ipa
+          if-no-files-found: error
+ "$RUNNER_TEMP/bikenav-valhalla-symbols.txt"
+          grep -E ' _bikenav_route_graph
+          test -s NativeValhalla/valhalla-default.json
+
+      - name: Generate Xcode project
+        run: |
+          xcodebuild -version
+          mkdir -p VendorLicenses
+          cp -R NativeValhalla/upstream-licenses/. VendorLicenses/
+          curl -fsSL --retry 3 https://raw.githubusercontent.com/Rallista/valhalla-mobile/0.6.6/LICENSE.md -o VendorLicenses/Valhalla-Mobile.txt
+          curl -fsSL --retry 3 https://raw.githubusercontent.com/valhalla/valhalla/3.9.2/LICENSE.md -o VendorLicenses/Valhalla.txt
+          xcodegen generate
+
+      - name: Build unsigned iOS app
+        run: |
+          xcodebuild build \
+            -project BikeNav.xcodeproj \
+            -scheme BikeNav \
+            -configuration Release \
+            -destination 'generic/platform=iOS' \
+            -derivedDataPath "$RUNNER_TEMP/BikeNavBuild" \
+            CODE_SIGNING_ALLOWED=NO
+
+      - name: Package IPA for Sideloadly
+        run: |
+          app="$RUNNER_TEMP/BikeNavBuild/Build/Products/Release-iphoneos/BikeNav.app"
+          test -f "$app/Info.plist"
+          test -x "$app/BikeNav"
+          test -f "$app/Frameworks/BikeNavValhalla.framework/BikeNavValhalla"
+          test -s "$app/valhalla-default.json"
+          staging="$(mktemp -d)"
+          mkdir -p "$staging/Payload" dist
+          ditto "$app" "$staging/Payload/BikeNav.app"
+          (cd "$staging" && /usr/bin/zip -qr "$GITHUB_WORKSPACE/dist/BikeNav.ipa" Payload)
+          unzip -t dist/BikeNav.ipa
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: BikeNav-unsigned
+          path: dist/BikeNav.ipa
+          if-no-files-found: error
+ "$RUNNER_TEMP/bikenav-valhalla-symbols.txt"
           test -s NativeValhalla/valhalla-default.json
 
       - name: Generate Xcode project
