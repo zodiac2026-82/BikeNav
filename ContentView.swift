@@ -228,18 +228,7 @@ struct ContentView: View {
     @State private var showingRoutingLogs = false
     @State private var showingSavedRoutes = false
     @State private var showingWaypoints = false
-    private enum PlannerAlert {
-        case saveRoute, deleteWaypoint(RideWaypoint)
-
-        var title: String {
-            switch self {
-            case .saveRoute: "Save route"
-            case .deleteWaypoint: "Delete waypoint?"
-            }
-        }
-    }
-
-    @State private var plannerAlert: PlannerAlert?
+    @State private var namingRoute = false
     @State private var showingRideOptions = false
     @State private var routeName = ""
     @State private var savedRoutes = SavedRideRoute.load()
@@ -347,17 +336,10 @@ struct ContentView: View {
         .onChange(of: showingRideOptions) { wasShowing, isShowing in
             if wasShowing && !isShowing { refreshPreview() }
         }
-        .alert(plannerAlert?.title ?? "", isPresented: showingPlannerAlert, presenting: plannerAlert) { alert in
-            switch alert {
-            case .saveRoute:
-                TextField("Route name", text: $routeName)
-                Button("Save") { saveCurrentRoute() }
-            case .deleteWaypoint(let waypoint):
-                Button("OK", role: .destructive) { deleteWaypoint(waypoint) }
-            }
+        .alert("Save route", isPresented: $namingRoute) {
+            TextField("Route name", text: $routeName)
+            Button("Save") { saveCurrentRoute() }
             Button("Cancel", role: .cancel) {}
-        } message: { alert in
-            if case .deleteWaypoint(let waypoint) = alert { Text(waypoint.name) }
         }
     }
 
@@ -1014,7 +996,7 @@ struct ContentView: View {
                 Spacer()
                 Button {
                     routeName = destination?.name ?? "Bike ride"
-                    plannerAlert = .saveRoute
+                    namingRoute = true
                 } label: {
                     Image(systemName: "bookmark")
                         .font(.title3)
@@ -1317,12 +1299,8 @@ struct ContentView: View {
         selectRoute(restored)
     }
 
-    private var showingPlannerAlert: Binding<Bool> {
-        Binding(get: { plannerAlert != nil }, set: { if !$0 { plannerAlert = nil } })
-    }
-
     private func handleMapLongPress(_ press: RouteOverviewMap.WaypointPress) {
-        guard !navigating, plannerAlert == nil else { return }
+        guard !navigating else { return }
         switch press {
         case .add(let coordinate):
             guard !calculating, CLLocationCoordinate2DIsValid(coordinate) else { return }
@@ -1331,17 +1309,10 @@ struct ContentView: View {
             waypoints.append(RideWaypoint(name: "Waypoint \(number)", point: RoutePoint(coordinate)))
             refreshAfterWaypointEdit()
         case .delete(let id):
-            if let waypoint = waypoints.first(where: { $0.id == id }) {
-                plannerAlert = .deleteWaypoint(waypoint)
-            }
+            guard let index = waypoints.firstIndex(where: { $0.id == id }) else { return }
+            waypoints.remove(at: index)
+            refreshAfterWaypointEdit()
         }
-    }
-
-    private func deleteWaypoint(_ waypoint: RideWaypoint) {
-        plannerAlert = nil
-        guard let index = waypoints.firstIndex(where: { $0.id == waypoint.id }) else { return }
-        waypoints.remove(at: index)
-        refreshAfterWaypointEdit()
     }
 
     private func refreshAfterWaypointEdit() {
@@ -2057,7 +2028,7 @@ private struct RouteOverviewMap: UIViewRepresentable {
         let longPress = UILongPressGestureRecognizer(target: context.coordinator,
                                                      action: #selector(Coordinator.handleLongPress(_:)))
         longPress.delegate = context.coordinator
-        overview.map.addGestureRecognizer(longPress)
+        overview.addGestureRecognizer(longPress)
         return overview
     }
 
@@ -2204,48 +2175,81 @@ private struct RouteOverviewMap: UIViewRepresentable {
         }
     }
 
-    final class Coordinator: NSObject, MKMapViewDelegate, UIGestureRecognizerDelegate {
-        var onLongPress: ((WaypointPress) -> Void)?
+    private final class WaypointView: MKAnnotationView {
+        private let number = UILabel()
 
-        // Give a press on a marker to its own recognizer so map hit-testing
-        // and MapKit's annotation selection cannot swallow the delete action.
-        func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer, shouldReceive touch: UITouch) -> Bool {
-            guard gestureRecognizer.view is MKMapView else { return true }
-            var view = touch.view
-            while let current = view, !(current is MKMapView) {
-                if let marker = current as? MKAnnotationView,
-                   let endpoint = marker.annotation as? Endpoint,
-                   endpoint.waypointID != nil {
-                    return false
-                }
-                view = current.superview
-            }
-            return true
+        override init(annotation: MKAnnotation?, reuseIdentifier: String?) {
+            super.init(annotation: annotation, reuseIdentifier: reuseIdentifier)
+            bounds = CGRect(x: 0, y: 0, width: 32, height: 32)
+            centerOffset = CGPoint(x: 0, y: -14)
+            backgroundColor = .systemOrange
+            layer.cornerRadius = 16
+            layer.borderWidth = 2
+            layer.borderColor = UIColor.white.cgColor
+            number.frame = bounds
+            number.textAlignment = .center
+            number.font = .monospacedDigitSystemFont(ofSize: 15, weight: .bold)
+            number.textColor = .black
+            number.isUserInteractionEnabled = false
+            addSubview(number)
+            canShowCallout = false
+            displayPriority = .required
+            zPriority = .max
+            collisionMode = .none
+            isAccessibilityElement = true
         }
 
-        @objc func handleMarkerLongPress(_ gesture: UILongPressGestureRecognizer) {
-            guard gesture.state == .began,
-                  let marker = gesture.view as? MKAnnotationView,
-                  let endpoint = marker.annotation as? Endpoint,
-                  let id = endpoint.waypointID else { return }
-            onLongPress?(.delete(id))
+        required init?(coder: NSCoder) { return nil }
+
+        func show(_ endpoint: Endpoint) {
+            annotation = endpoint
+            number.text = endpoint.stop.map { String($0) }
+            accessibilityLabel = endpoint.title
+        }
+    }
+
+    final class Coordinator: NSObject, MKMapViewDelegate, UIGestureRecognizerDelegate {
+        var onLongPress: ((WaypointPress) -> Void)?
+        private weak var deleteAlert: UIAlertController?
+
+        func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer,
+                               shouldRecognizeSimultaneouslyWith otherGestureRecognizer: UIGestureRecognizer) -> Bool {
+            true
         }
 
         @objc func handleLongPress(_ gesture: UILongPressGestureRecognizer) {
-            guard gesture.state == .began, let map = gesture.view as? MKMapView else { return }
+            guard gesture.state == .began, let overview = gesture.view as? OverviewMapView else { return }
+            let map = overview.map
             let location = gesture.location(in: map)
             let hits = map.annotations.compactMap { annotation -> (Endpoint, CGFloat)? in
                 guard let endpoint = annotation as? Endpoint, let view = map.view(for: annotation),
                       !view.isHidden else { return nil }
-                let rect = view.convert(view.bounds, to: map).insetBy(dx: -6, dy: -6)
+                let rect = view.convert(view.bounds, to: map).insetBy(dx: -8, dy: -8)
                 guard rect.contains(location) else { return nil }
                 return (endpoint, hypot(rect.midX - location.x, rect.midY - location.y))
             }
-            if let id = hits.filter({ $0.0.waypointID != nil }).min(by: { $0.1 < $1.1 })?.0.waypointID {
-                onLongPress?(.delete(id))
+            if let waypoint = hits.filter({ $0.0.waypointID != nil }).min(by: { $0.1 < $1.1 })?.0 {
+                confirmDeletion(of: waypoint, on: map)
             } else if hits.isEmpty {
                 onLongPress?(.add(map.convert(location, toCoordinateFrom: map)))
             }
+        }
+
+        private func confirmDeletion(of waypoint: Endpoint, on map: MKMapView) {
+            guard deleteAlert == nil, let id = waypoint.waypointID,
+                  var presenter = map.window?.rootViewController else { return }
+            while let presented = presenter.presentedViewController {
+                presenter = presented
+            }
+            guard !(presenter is UIAlertController) else { return }
+
+            let alert = UIAlertController(title: "Delete waypoint?", message: waypoint.title, preferredStyle: .alert)
+            alert.addAction(UIAlertAction(title: "Cancel", style: .cancel))
+            alert.addAction(UIAlertAction(title: "OK", style: .destructive) { [weak self] _ in
+                self?.onLongPress?(.delete(id))
+            })
+            deleteAlert = alert
+            presenter.present(alert, animated: true)
         }
 
         func mapView(_ mapView: MKMapView, rendererFor overlay: MKOverlay) -> MKOverlayRenderer {
@@ -2260,23 +2264,26 @@ private struct RouteOverviewMap: UIViewRepresentable {
 
         func mapView(_ mapView: MKMapView, viewFor annotation: MKAnnotation) -> MKAnnotationView? {
             guard let endpoint = annotation as? Endpoint else { return nil }
-            let identifier = endpoint.waypointID == nil ? "RouteEndpoint" : "RouteWaypoint"
-            let marker: MKMarkerAnnotationView
-            if let reused = mapView.dequeueReusableAnnotationView(withIdentifier: identifier) as? MKMarkerAnnotationView {
-                marker = reused
-            } else {
-                marker = MKMarkerAnnotationView(annotation: endpoint, reuseIdentifier: identifier)
-                if endpoint.waypointID != nil {
-                    marker.isUserInteractionEnabled = true
-                    let longPress = UILongPressGestureRecognizer(target: self,
-                                                                 action: #selector(handleMarkerLongPress(_:)))
-                    marker.addGestureRecognizer(longPress)
-                }
+            if endpoint.waypointID != nil {
+                let identifier = "RouteWaypoint"
+                let waypoint = (mapView.dequeueReusableAnnotationView(withIdentifier: identifier) as? WaypointView)
+                    ?? WaypointView(annotation: endpoint, reuseIdentifier: identifier)
+                waypoint.show(endpoint)
+                waypoint.accessibilityCustomActions = [
+                    UIAccessibilityCustomAction(name: "Delete waypoint") { [weak self, weak mapView] _ in
+                        guard let self, let mapView else { return false }
+                        self.confirmDeletion(of: endpoint, on: mapView)
+                        return true
+                    }
+                ]
+                return waypoint
             }
+            let identifier = "RouteEndpoint"
+            let marker = (mapView.dequeueReusableAnnotationView(withIdentifier: identifier) as? MKMarkerAnnotationView)
+                ?? MKMarkerAnnotationView(annotation: endpoint, reuseIdentifier: identifier)
             marker.annotation = endpoint
-            marker.markerTintColor = endpoint.stop != nil ? .systemOrange : (endpoint.isStart ? .systemGreen : .systemRed)
-            marker.glyphImage = endpoint.stop == nil ? UIImage(systemName: endpoint.isStart ? "bicycle" : "flag.fill") : nil
-            marker.glyphText = endpoint.stop.map { String($0) }
+            marker.markerTintColor = endpoint.isStart ? .systemGreen : .systemRed
+            marker.glyphImage = UIImage(systemName: endpoint.isStart ? "bicycle" : "flag.fill")
             marker.titleVisibility = .hidden
             marker.displayPriority = .required
             marker.collisionMode = .none
