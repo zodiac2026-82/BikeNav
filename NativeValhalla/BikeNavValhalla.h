@@ -13,6 +13,8 @@ BIKENAV_EXPORT int bikenav_build_graph(const char *config_path, const char *sour
                                        void *context, char **error);
 BIKENAV_EXPORT char *bikenav_route_graph(const char *config_path, const char *directory,
                                         const char *request, char **error);
+BIKENAV_EXPORT char *bikenav_trace_graph(const char *config_path, const char *directory,
+                                         const char *request, char **error);
 BIKENAV_EXPORT void bikenav_free_graph_string(char *string);
 
 #ifdef __cplusplus

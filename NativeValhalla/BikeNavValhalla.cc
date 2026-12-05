@@ -131,17 +131,30 @@ int bikenav_build_graph(const char *config_path, const char *source_path,
   return 0;
 }
 
-char *bikenav_route_graph(const char *config_path, const char *directory,
-                         const char *request, char **error) {
+namespace {
+char *query_graph(const char *config_path, const char *directory, const char *request,
+                  bool trace, char **error) {
   try {
     valhalla::tyr::actor_t actor{configuration(config_path, directory), true};
-    return ::strdup(actor.route(request).c_str());
+    auto result = trace ? actor.trace_attributes(request) : actor.route(request);
+    return ::strdup(result.c_str());
   } catch (const std::exception &failure) {
     *error = ::strdup(failure.what());
   } catch (...) {
     *error = ::strdup("The native router stopped unexpectedly.");
   }
   return nullptr;
+}
+} // namespace
+
+char *bikenav_route_graph(const char *config_path, const char *directory,
+                         const char *request, char **error) {
+  return query_graph(config_path, directory, request, false, error);
+}
+
+char *bikenav_trace_graph(const char *config_path, const char *directory,
+                          const char *request, char **error) {
+  return query_graph(config_path, directory, request, true, error);
 }
 
 void bikenav_free_graph_string(char *string) {
