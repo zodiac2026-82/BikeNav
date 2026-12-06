@@ -11,6 +11,7 @@ struct NavigationMap: UIViewRepresentable {
     let compass: CLLocationDirection?
     let followsHeading: Bool
     let reduceMotion: Bool
+    let zoomResetRequest: Int
 
     func makeCoordinator() -> Coordinator { Coordinator() }
 
@@ -25,7 +26,8 @@ struct NavigationMap: UIViewRepresentable {
 
     func updateUIView(_ map: MKMapView, context: Context) {
         context.coordinator.update(route: route, destination: destination, location: location,
-                                   compass: compass, followsHeading: followsHeading, reduceMotion: reduceMotion)
+                                   compass: compass, followsHeading: followsHeading, reduceMotion: reduceMotion,
+                                   zoomResetRequest: zoomResetRequest)
     }
 
     static func dismantleUIView(_ map: MKMapView, coordinator: Coordinator) {
@@ -33,7 +35,8 @@ struct NavigationMap: UIViewRepresentable {
         map.delegate = nil
     }
 
-    final class Coordinator: NSObject, MKMapViewDelegate {
+    final class Coordinator: NSObject, MKMapViewDelegate, UIGestureRecognizerDelegate {
+        private static let defaultCameraDistance: CLLocationDistance = 650
         private weak var map: MKMapView?
         private var frames: CADisplayLink?
         private var route: MKPolyline?
@@ -47,10 +50,17 @@ struct NavigationMap: UIViewRepresentable {
         private var targetHeading = 0.0
         private var targetArrowHeading = 0.0
         private var lastFrame = 0.0
+        private var isPinching = false
+        private var keepsPinchZoom = false
+        private var zoomResetRequest = 0
 
         func attach(to map: MKMapView) {
             self.map = map
             map.delegate = self
+            let pinch = UIPinchGestureRecognizer(target: self, action: #selector(trackPinch(_:)))
+            pinch.delegate = self
+            pinch.cancelsTouchesInView = false
+            map.addGestureRecognizer(pinch)
             rider.title = "Current location"
             let frames = CADisplayLink(target: self, selector: #selector(frame(_:)))
             frames.preferredFrameRateRange = CAFrameRateRange(minimum: 30, maximum: 60, preferred: 60)
@@ -65,8 +75,13 @@ struct NavigationMap: UIViewRepresentable {
         }
 
         func update(route: MKPolyline?, destination coordinate: CLLocationCoordinate2D?, location: CLLocation?,
-                    compass: CLLocationDirection?, followsHeading: Bool, reduceMotion: Bool) {
+                    compass: CLLocationDirection?, followsHeading: Bool, reduceMotion: Bool, zoomResetRequest: Int) {
             guard let map else { return }
+            let resetsZoom = self.zoomResetRequest != zoomResetRequest
+            if resetsZoom {
+                self.zoomResetRequest = zoomResetRequest
+                keepsPinchZoom = false
+            }
             if self.route !== route {
                 if let previous = self.route { map.removeOverlay(previous) }
                 self.route = route
@@ -104,7 +119,12 @@ struct NavigationMap: UIViewRepresentable {
             }
             targetPosition = point
 
+            if resetsZoom, !reduceMotion, let position {
+                applyCamera(on: map, at: position)
+            }
+
             if position == nil || reduceMotion {
+                if isPinching, !resetsZoom { return }
                 let firstFix = position == nil
                 position = point
                 heading = targetHeading
@@ -123,6 +143,10 @@ struct NavigationMap: UIViewRepresentable {
         }
 
         @objc private func frame(_ link: CADisplayLink) {
+            if isPinching {
+                lastFrame = 0
+                return
+            }
             guard let position, let targetPosition, let map else { link.isPaused = true; return }
             let dt = lastFrame == 0 ? link.duration : min(0.10, link.timestamp - lastFrame)
             lastFrame = link.timestamp
@@ -149,8 +173,27 @@ struct NavigationMap: UIViewRepresentable {
             }
         }
 
+        @objc private func trackPinch(_ gesture: UIPinchGestureRecognizer) {
+            switch gesture.state {
+            case .began, .changed:
+                isPinching = true
+                keepsPinchZoom = true
+            case .ended, .cancelled, .failed:
+                isPinching = false
+            default:
+                break
+            }
+        }
+
+        func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer,
+                               shouldRecognizeSimultaneouslyWith otherGestureRecognizer: UIGestureRecognizer) -> Bool {
+            true
+        }
+
         private func applyCamera(on map: MKMapView, at position: MKMapPoint) {
-            map.setCamera(MKMapCamera(lookingAtCenter: position.coordinate, fromDistance: 650,
+            // Read MapKit's current distance so heading and GPS updates keep the user's zoom.
+            let distance = keepsPinchZoom ? map.camera.centerCoordinateDistance : Self.defaultCameraDistance
+            map.setCamera(MKMapCamera(lookingAtCenter: position.coordinate, fromDistance: distance,
                                       pitch: 50, heading: heading), animated: false)
             rider.coordinate = position.coordinate
             orientArrow(in: map)

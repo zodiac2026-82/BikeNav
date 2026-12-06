@@ -167,10 +167,11 @@ final class AddressAutocomplete: NSObject, ObservableObject,
 
 private struct FavouriteDestination: Codable, Identifiable {
     let id: UUID
-    let name: String
+    var name: String
     let address: String
     let latitude: Double
     let longitude: Double
+    var originalName: String?
 
     var mapItem: MKMapItem {
         let coordinate = CLLocationCoordinate2D(latitude: latitude, longitude: longitude)
@@ -179,11 +180,13 @@ private struct FavouriteDestination: Codable, Identifiable {
         return item
     }
 
-    func matches(_ item: MKMapItem) -> Bool {
+    func matches(_ item: MKMapItem, resolvedAddress: String) -> Bool {
         let coordinate = item.location.coordinate
         let savedLocation = CLLocation(latitude: latitude, longitude: longitude)
         let itemLocation = CLLocation(latitude: coordinate.latitude, longitude: coordinate.longitude)
-        return savedLocation.distance(from: itemLocation) < 8 && (item.name == nil || name == item.name)
+        return savedLocation.distance(from: itemLocation) < 8 &&
+            (address.localizedCaseInsensitiveCompare(resolvedAddress) == .orderedSame ||
+             item.name == nil || name == item.name || originalName == item.name)
     }
 }
 
@@ -226,6 +229,8 @@ struct ContentView: View {
     @State private var startText = ""
     @State private var customStart: MKMapItem?
     @State private var showingFavourites = false
+    @State private var favouriteToAdd: FavouriteDestination?
+    @State private var favouriteToRename: FavouriteDestination?
     @ScaledMetric(relativeTo: .title2) private var turnInstructionSize: CGFloat = 25
     @ScaledMetric(relativeTo: .title) private var rideMetricSize: CGFloat = 36
     @ScaledMetric(relativeTo: .title) private var compactRideMetricSize: CGFloat = 24
@@ -305,6 +310,7 @@ struct ContentView: View {
     @State private var turnCue = TurnCueProgress()
     @AppStorage("muteRideDirections") private var muteRideDirections = false
     @AppStorage("rotateNavigationMap") private var rotateNavigationMap = true
+    @State private var navigationZoomReset = 0
     @State private var rideProgress: RideProgress?
     @State private var offRoute = OffRouteDetector()
     @State private var rerouteTask: Task<Void, Never>?
@@ -348,6 +354,9 @@ struct ContentView: View {
             TextField("Route name", text: $routeName)
             Button("Save") { saveCurrentRoute() }
             Button("Cancel", role: .cancel) {}
+        }
+        .sheet(item: $favouriteToAdd) { favourite in
+            FavouriteNameEditor(favourite: favourite, isNew: true, onSave: saveFavourite)
         }
     }
 
@@ -467,10 +476,12 @@ struct ContentView: View {
         if navigating {
             NavigationMap(route: route?.polyline, destination: destination?.location.coordinate,
                           location: gps.location, compass: gps.heading,
-                          followsHeading: rotateNavigationMap, reduceMotion: reduceMotion)
+                          followsHeading: rotateNavigationMap, reduceMotion: reduceMotion,
+                          zoomResetRequest: navigationZoomReset)
                 .overlay(alignment: .bottomTrailing) {
                     Button {
                         rotateNavigationMap.toggle()
+                        navigationZoomReset += 1
                     } label: {
                         Image(systemName: rotateNavigationMap ? NavigationMap.arrow : "location.north")
                             .font(.title2)
@@ -479,6 +490,7 @@ struct ContentView: View {
                             .shadow(radius: 3)
                     }
                     .accessibilityLabel(rotateNavigationMap ? "Switch to north up" : "Follow phone heading")
+                    .accessibilityHint("Resets the map zoom")
                     .padding()
                 }
         } else {
@@ -913,28 +925,38 @@ struct ContentView: View {
                                            description: Text("Tap the star in a route preview to save its destination."))
                 }
                 ForEach(favourites) { favourite in
-                    Button {
-                        showingFavourites = false
-                        pinnedDestination = nil
-                        destinationText = favourite.address
-                        Task { await calculateRoute(resolvedDestination: favourite.mapItem) }
-                    } label: {
-                        VStack(alignment: .leading, spacing: 3) {
-                            Text(favourite.name).foregroundStyle(.primary)
-                            if favourite.address != favourite.name {
-                                Text(favourite.address)
-                                    .font(.subheadline)
-                                    .foregroundStyle(.secondary)
-                            }
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text(favourite.name)
+                        if favourite.address != favourite.name {
+                            Text(favourite.address)
+                                .font(.subheadline)
+                                .foregroundStyle(.secondary)
                         }
-                        .frame(maxWidth: .infinity, alignment: .leading)
                     }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .contentShape(Rectangle())
+                    .gesture(
+                        LongPressGesture().exclusively(before: TapGesture())
+                            .onEnded { gesture in
+                                switch gesture {
+                                case .first: favouriteToRename = favourite
+                                case .second: openFavourite(favourite)
+                                }
+                            }
+                    )
+                    .accessibilityElement(children: .combine)
+                    .accessibilityAddTraits(.isButton)
+                    .accessibilityAction { openFavourite(favourite) }
+                    .accessibilityAction(named: Text("Rename favourite")) { favouriteToRename = favourite }
                 }
                 .onDelete { offsets in
                     var remaining = favourites
                     remaining.remove(atOffsets: offsets)
                     saveFavourites(remaining)
                 }
+            }
+            .sheet(item: $favouriteToRename) { favourite in
+                FavouriteNameEditor(favourite: favourite, isNew: false, onSave: saveFavourite)
             }
             .navigationTitle("Favourites")
             .navigationBarTitleDisplayMode(.inline)
@@ -946,15 +968,39 @@ struct ContentView: View {
         }
     }
 
+    private func openFavourite(_ favourite: FavouriteDestination) {
+        showingFavourites = false
+        pinnedDestination = nil
+        destinationText = favourite.address
+        Task { await calculateRoute(resolvedDestination: favourite.mapItem) }
+    }
+
+    private func favouriteAddress(for item: MKMapItem) -> String {
+        let addresses: [String?] = [item.address?.fullAddress, destinationText, item.name]
+        return addresses.compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .first { !$0.isEmpty } ?? "Dropped pin"
+    }
+
     private func toggleFavourite(_ item: MKMapItem) {
+        let address = favouriteAddress(for: item)
         var updated = favourites
-        if let index = updated.firstIndex(where: { $0.matches(item) }) {
+        if let index = updated.firstIndex(where: { $0.matches(item, resolvedAddress: address) }) {
             updated.remove(at: index)
+            saveFavourites(updated)
         } else {
             let coordinate = item.location.coordinate
-            let address = item.address?.fullAddress ?? destinationText
-            updated.append(FavouriteDestination(id: UUID(), name: item.name ?? address, address: address,
-                                                latitude: coordinate.latitude, longitude: coordinate.longitude))
+            favouriteToAdd = FavouriteDestination(id: UUID(), name: address, address: address,
+                                                   latitude: coordinate.latitude, longitude: coordinate.longitude,
+                                                   originalName: item.name)
+        }
+    }
+
+    private func saveFavourite(_ favourite: FavouriteDestination) {
+        var updated = favourites
+        if let index = updated.firstIndex(where: { $0.id == favourite.id }) {
+            updated[index] = favourite
+        } else {
+            updated.append(favourite)
         }
         saveFavourites(updated)
     }
@@ -976,7 +1022,8 @@ struct ContentView: View {
                     .lineLimit(2)
                 Spacer()
                 if let destination {
-                    let saved = favourites.contains { $0.matches(destination) }
+                    let address = favouriteAddress(for: destination)
+                    let saved = favourites.contains { $0.matches(destination, resolvedAddress: address) }
                     Button {
                         toggleFavourite(destination)
                     } label: {
@@ -1971,6 +2018,64 @@ struct ContentView: View {
         }
 
         return "\(Int(distance)) m"
+    }
+}
+
+private struct FavouriteNameEditor: View {
+    @Environment(\.dismiss) private var dismiss
+    @State private var name: String
+
+    let favourite: FavouriteDestination
+    let isNew: Bool
+    let onSave: (FavouriteDestination) -> Void
+
+    init(favourite: FavouriteDestination, isNew: Bool, onSave: @escaping (FavouriteDestination) -> Void) {
+        self.favourite = favourite
+        self.isNew = isNew
+        self.onSave = onSave
+        _name = State(initialValue: favourite.name)
+    }
+
+    var body: some View {
+        NavigationStack {
+            ScrollView {
+                VStack(alignment: .leading, spacing: 8) {
+                    Text("Favourite name")
+                        .font(.headline)
+                        .accessibilityHidden(true)
+                    TextField("Favourite name", text: $name)
+                        .textFieldStyle(.roundedBorder)
+                        .submitLabel(.done)
+                        .onSubmit(save)
+                    Text(favourite.address)
+                        .font(.subheadline)
+                        .foregroundStyle(.secondary)
+                }
+                .padding()
+            }
+            .navigationTitle(isNew ? "Add favourite" : "Rename favourite")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("Cancel") { dismiss() }
+                }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("Save", action: save)
+                }
+            }
+        }
+        .presentationDetents([.medium, .large])
+    }
+
+    private func save() {
+        let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        var updated = favourite
+        if !isNew, updated.originalName == nil {
+            updated.originalName = favourite.name
+        }
+        updated.name = trimmed.isEmpty ? favourite.address : trimmed
+        onSave(updated)
+        dismiss()
     }
 }
 
