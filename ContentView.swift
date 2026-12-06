@@ -508,7 +508,23 @@ struct ContentView: View {
                 }
             }
             .overlay(alignment: .bottomTrailing) {
-                if route == nil {
+                if route != nil {
+                    Button {
+                        routeName = destination?.name ?? "Bike ride"
+                        namingRoute = true
+                    } label: {
+                        Image(systemName: "bookmark")
+                            .font(.body.weight(.semibold))
+                            .foregroundStyle(Color.accentColor)
+                            .frame(width: planningMapControlSize, height: planningMapControlSize)
+                            .background(.white, in: Circle())
+                            .contentShape(Circle())
+                            .shadow(radius: 3)
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("Save route")
+                    .padding(8)
+                } else {
                     Button {
                         centerOnUser()
                     } label: {
@@ -721,6 +737,7 @@ struct ContentView: View {
         HStack(spacing: 10) {
             Image(systemName: field.icon)
                 .foregroundStyle(.secondary)
+                .frame(width: 20)
                 .accessibilityHidden(true)
 
             VStack(alignment: .leading, spacing: 0) {
@@ -728,25 +745,13 @@ struct ContentView: View {
                     .font(.caption)
                     .foregroundStyle(.secondary)
                     .accessibilityHidden(true)
-                TextField(field.prompt, text: text, prompt: Text(field.prompt).foregroundStyle(.secondary))
-                    .accessibilityLabel(field.label)
-                    .focused($focusedAddress, equals: field)
-                    .autocorrectionDisabled()
-                    .submitLabel(field == .start ? .next : .search)
-                    .onChange(of: text.wrappedValue) { _, _ in
-                        if focusedAddress == field {
-                            if field == .start { customStart = nil }
-                            if field == .destination { pinnedDestination = nil }
-                            clearRoute()
-                            updateSuggestions(for: field)
-                        }
-                    }
-                    .onSubmit {
-                        if field == .start {
-                            focusedAddress = .destination
-                        } else {
-                            Task { await calculateRoute() }
-                        }
+                // Size both rows from the same text line as the editor switches between prompt and value.
+                Text("Ag")
+                    .hidden()
+                    .accessibilityHidden(true)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .overlay(alignment: .leading) {
+                        addressTextField(field, text: text)
                     }
             }
             .font(.subheadline)
@@ -773,6 +778,29 @@ struct ContentView: View {
         .padding(.vertical, 2)
         .frame(minHeight: 36)
         .background(Color.gray.opacity(0.12), in: RoundedRectangle(cornerRadius: 10))
+    }
+
+    private func addressTextField(_ field: AddressField, text: Binding<String>) -> some View {
+        TextField(field.prompt, text: text, prompt: Text(field.prompt).foregroundStyle(.secondary))
+            .accessibilityLabel(field.label)
+            .focused($focusedAddress, equals: field)
+            .autocorrectionDisabled()
+            .submitLabel(field == .start ? .next : .search)
+            .onChange(of: text.wrappedValue) { _, _ in
+                if focusedAddress == field {
+                    if field == .start { customStart = nil }
+                    if field == .destination { pinnedDestination = nil }
+                    clearRoute()
+                    updateSuggestions(for: field)
+                }
+            }
+            .onSubmit {
+                if field == .start {
+                    focusedAddress = .destination
+                } else {
+                    Task { await calculateRoute() }
+                }
+            }
     }
 
     private func updateSuggestions(for field: AddressField) {
@@ -947,16 +975,6 @@ struct ContentView: View {
                     .font(.subheadline.weight(.semibold))
                     .lineLimit(2)
                 Spacer()
-                Button {
-                    routeName = destination?.name ?? "Bike ride"
-                    namingRoute = true
-                } label: {
-                    Image(systemName: "bookmark")
-                        .font(.title3)
-                        .frame(width: 38, height: 38)
-                }
-                .buttonStyle(.plain)
-                .accessibilityLabel("Save route")
                 if let destination {
                     let saved = favourites.contains { $0.matches(destination) }
                     Button {
