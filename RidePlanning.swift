@@ -57,8 +57,8 @@ struct RouteSurface: Codable, Sendable {
     var hasData: Bool { cyclePaths + roadsWithBikeLanes + paved + unpaved + unknown > 0 }
 }
 
-struct SavedRideRoute: Codable, Identifiable {
-    struct Cue: Codable {
+struct SavedRideRoute: Codable, Identifiable, Sendable {
+    struct Cue: Codable, Sendable {
         let instructions: String
         let end: RoutePoint
     }
@@ -96,5 +96,43 @@ struct SavedRideRoute: Codable, Identifiable {
                   points: points, steps: cues.map { .init(instructions: $0.instructions, end: $0.end.coordinate) },
                   name: name, usesOpenStreetMap: usesOpenStreetMap, profiles: profiles,
                   legEnds: legEnds, surface: surface, fixedTrack: fixedTrack)
+    }
+}
+
+enum OfflineRide {
+    static let root = URL.applicationSupportDirectory.appendingPathComponent("BikeNav-offline-rides-v1", isDirectory: true)
+
+    static func folder(for id: UUID) -> URL {
+        root.appendingPathComponent(id.uuidString, isDirectory: true)
+    }
+
+    static func graph(for id: UUID) -> URL {
+        folder(for: id).appendingPathComponent("graph", isDirectory: true)
+    }
+
+    static func downloadedIDs() -> Set<UUID> {
+        let folders = (try? FileManager.default.contentsOfDirectory(
+            at: root, includingPropertiesForKeys: nil, options: .skipsHiddenFiles
+        )) ?? []
+        return Set(folders.compactMap { folder in
+            guard FileManager.default.fileExists(atPath: folder.appendingPathComponent("route.json").path) else { return nil }
+            return UUID(uuidString: folder.lastPathComponent)
+        })
+    }
+
+    static func load(_ id: UUID) throws -> SavedRideRoute {
+        let file = folder(for: id).appendingPathComponent("route.json")
+        let route = try JSONDecoder().decode(SavedRideRoute.self, from: Data(contentsOf: file))
+        guard route.id == id, route.points.count >= 2,
+              route.fixedTrack || FileManager.default.fileExists(atPath: graph(for: id).appendingPathComponent("graph.json").path)
+        else { throw CocoaError(.fileReadCorruptFile) }
+        return route
+    }
+
+    static func remove(_ id: UUID) throws {
+        let folder = folder(for: id)
+        if FileManager.default.fileExists(atPath: folder.path) {
+            try FileManager.default.removeItem(at: folder)
+        }
     }
 }

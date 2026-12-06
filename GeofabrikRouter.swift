@@ -3,6 +3,7 @@ import MapKit
 
 actor GeofabrikRouter {
     typealias Window = GeofabrikExtracts.Window
+    static let shared = GeofabrikRouter()
 
     private struct Response: Decodable {
         struct Trip: Decodable {
@@ -27,7 +28,7 @@ actor GeofabrikRouter {
     }
 
     private enum RoutingError: LocalizedError {
-        case noExtract, invalidData, native(String)
+        case noExtract, invalidData, outsideOfflineArea, alreadyDownloading, native(String)
 
         var errorDescription: String? {
             switch self {
@@ -35,6 +36,10 @@ actor GeofabrikRouter {
                 return "Geofabrik has no single extract covering this route."
             case .invalidData:
                 return "BikeNav couldn't read the local routing data."
+            case .outsideOfflineArea:
+                return "You’re outside the downloaded area."
+            case .alreadyDownloading:
+                return "This ride is already downloading."
             case .native(let message):
                 return message
             }
@@ -50,6 +55,8 @@ actor GeofabrikRouter {
     private let nativeQueue = DispatchQueue(label: "com.bikenav.valhalla", qos: .utility)
     private let cacheLifetime: TimeInterval = 30 * 24 * 60 * 60
     private var cleanedInterruptedBuilds = false
+    private var cleanedInterruptedDownloads = false
+    private var offlineDownloads: Set<UUID> = []
 
     private var cacheRoot: URL {
         URL.applicationSupportDirectory.appendingPathComponent("GeofabrikRouting-v1", isDirectory: true)
@@ -168,6 +175,75 @@ actor GeofabrikRouter {
         try files.moveItem(at: staging, to: destination)
         trace.mark("graph.save.end")
         return destination
+    }
+
+    func downloadRide(_ saved: SavedRideRoute, preferredProfile: OSMRouteProfile, speed: Double?,
+                      progress: (String) async -> Void) async throws {
+        guard let start = saved.points.first, saved.points.count >= 2 else { throw RoutingError.invalidData }
+        if (try? OfflineRide.load(saved.id)) != nil { return }
+        guard offlineDownloads.insert(saved.id).inserted else { throw RoutingError.alreadyDownloading }
+        defer { offlineDownloads.remove(saved.id) }
+
+        let files = FileManager.default
+        var root = OfflineRide.root
+        try files.createDirectory(at: root, withIntermediateDirectories: true)
+        var properties = URLResourceValues()
+        properties.isExcludedFromBackup = true
+        try root.setResourceValues(properties)
+        if !cleanedInterruptedDownloads {
+            let folders = try files.contentsOfDirectory(at: root, includingPropertiesForKeys: nil)
+            for folder in folders where folder.lastPathComponent.hasPrefix(".") {
+                try? files.removeItem(at: folder)
+            }
+            cleanedInterruptedDownloads = true
+        }
+        let staging = root.appendingPathComponent("." + UUID().uuidString, isDirectory: true)
+        try files.createDirectory(at: staging, withIntermediateDirectories: false)
+        defer { try? files.removeItem(at: staging) }
+
+        var offline = saved
+        if !saved.fixedTrack {
+            let locations = [start] + saved.waypoints.map(\.point) + [saved.destination.point]
+            // Apple-planned rides get an independent OSM route between the saved stops.
+            let coverage = (saved.usesOpenStreetMap ? saved.points + locations : locations).reduce(MKMapRect.null) { area, location in
+                let point = MKMapPoint(location.coordinate)
+                return area.union(MKMapRect(x: point.x, y: point.y, width: 1, height: 1))
+            }
+            let trace = RoutingTrace(preview: false)
+            let source = try await graphDirectory(covering: Window(coverage, buffer: 4000),
+                                                  core: Window(coverage, buffer: 0), trace: trace, progress: progress)
+            try Task.checkCancellation()
+            let graph = staging.appendingPathComponent("graph", isDirectory: true)
+            try files.copyItem(at: source, to: graph)
+            if !saved.usesOpenStreetMap {
+                await progress("Preparing offline directions…")
+                let replacement = try await offlineRoute(locations: locations, waypointNames: saved.waypoints.map(\.name),
+                                                          graph: graph, profile: preferredProfile, speed: speed)
+                offline = SavedRideRoute(id: saved.id, name: saved.name, points: replacement.points,
+                                         cues: replacement.steps.map {
+                                             .init(instructions: $0.instructions, end: RoutePoint($0.end))
+                                         }, distance: replacement.distance, expectedTime: replacement.expectedTravelTime,
+                                         destination: saved.destination, waypoints: saved.waypoints,
+                                         legEnds: replacement.legEnds, usesOpenStreetMap: true,
+                                         profiles: replacement.profiles)
+            }
+        }
+        try Task.checkCancellation()
+        try JSONEncoder().encode(offline).write(to: staging.appendingPathComponent("route.json"), options: .atomic)
+        try OfflineRide.remove(saved.id)
+        try files.moveItem(at: staging, to: OfflineRide.folder(for: saved.id))
+    }
+
+    func offlineRoute(locations: [RoutePoint], waypointNames: [String], graph: URL,
+                      profile: OSMRouteProfile, speed: Double?) async throws -> BikeRoute {
+        let metadata = try Data(contentsOf: graph.appendingPathComponent("graph.json"))
+        let window = try JSONDecoder().decode(Graph.self, from: metadata).window
+        guard locations.allSatisfy({ point in
+            (window.south...window.north).contains(point.lat) && (window.west...window.east).contains(point.lon)
+        }) else { throw RoutingError.outsideOfflineArea }
+        let trip = try await calculate(locations: locations, using: graph, profile: profile,
+                                       speed: speed, trace: RoutingTrace(preview: false))
+        return try makeRoute(trip, profile: profile, graph: graph, waypointNames: waypointNames)
     }
 
     private func configPath() throws -> String {

@@ -244,6 +244,10 @@ struct ContentView: View {
     @State private var showingRideOptions = false
     @State private var routeName = ""
     @State private var savedRoutes = SavedRideRoute.load()
+    @State private var offlineRideIDs = OfflineRide.downloadedIDs()
+    @State private var offlineDownloads: [UUID: String] = [:]
+    @State private var activeOfflineRide: UUID?
+    @AppStorage("hasSeenBikeNavWelcome") private var hasSeenWelcome = false
     @State private var waypoints: [RideWaypoint] = []
     @State private var routeWaypointPlan: [RideWaypoint] = []
     @State private var waypointsBeforeEditing: [RideWaypoint] = []
@@ -298,7 +302,7 @@ struct ContentView: View {
     @State private var routeThumbnailMap: (routeID: UUID, snapshot: MKMapSnapshotter.Snapshot)?
     @AppStorage("avoidHighways") private var avoidHighways = false
     @State private var steps: [BikeRoute.Step] = []
-    @State private var osmRouter = GeofabrikRouter()
+    private let osmRouter = GeofabrikRouter.shared
     @ObservedObject private var osmPreparation = OSMPreparation.shared
     @State private var offeredOSMLocation = false
     @AppStorage("useOSMRouting") private var prefersOSMRouting = false
@@ -330,8 +334,9 @@ struct ContentView: View {
     var body: some View {
         mainContent
         .sheet(isPresented: $showingSavedRoutes) {
-            RouteLibraryView(routes: savedRoutes, open: openSavedRoute,
-                             add: addSavedRoute, remove: removeSavedRoutes)
+            RouteLibraryView(routes: savedRoutes, offlineIDs: offlineRideIDs, downloads: offlineDownloads,
+                             open: openSavedRoute, add: addSavedRoute, remove: removeSavedRoutes,
+                             download: downloadSavedRide, removeDownload: removeOfflineRide)
         }
         .sheet(isPresented: $showingWaypoints, onDismiss: {
             if waypoints != waypointsBeforeEditing { refreshAfterWaypointEdit() }
@@ -358,6 +363,80 @@ struct ContentView: View {
         .sheet(item: $favouriteToAdd) { favourite in
             FavouriteNameEditor(favourite: favourite, isNew: true, onSave: saveFavourite)
         }
+        .fullScreenCover(isPresented: Binding(get: { !hasSeenWelcome }, set: { if !$0 { hasSeenWelcome = true } })) {
+            welcomeScreen
+                .onAppear { gps.start() }
+        }
+        .onReceive(gps.$location.compactMap { $0 }) { location in
+            if !offeredOSMLocation, !osmPreparation.isReady {
+                offeredOSMLocation = true
+                Task { await osmPreparation.offer(location.coordinate) }
+            }
+        }
+        .task { await osmPreparation.restore() }
+    }
+
+    private var welcomeScreen: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 24) {
+                Label("BikeNav", systemImage: "bicycle")
+                    .font(.largeTitle.bold())
+                    .accessibilityAddTraits(.isHeader)
+
+                VStack(alignment: .leading, spacing: 8) {
+                    Text("No-frills bike navigation")
+                        .font(.title2.bold())
+                    Text("Plan a ride in a few taps. Get spoken turn-by-turn directions, see your next turn on the lock screen, and save favourite places and routes.")
+                }
+
+                VStack(alignment: .leading, spacing: 8) {
+                    Label("Apple Maps routing", systemImage: "map")
+                        .font(.headline)
+                    Text("BikeNav uses Apple Maps cycling directions by default.")
+                }
+
+                VStack(alignment: .leading, spacing: 8) {
+                    Label("OpenStreetMap routing", systemImage: "arrow.triangle.branch")
+                        .font(.headline)
+                    Text("Once your regional data is ready, turn on OSM routing in Ride preferences to compare Direct, Balanced and Quieter routes when available.")
+                    switch osmPreparation.status {
+                    case .waiting:
+                        Text("The regional download starts when BikeNav has your location or you set a starting point.")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    case .ready:
+                        Label("Regional OSM data ready", systemImage: "checkmark.circle")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    default:
+                        osmDownloadStatus
+                    }
+                }
+
+                VStack(alignment: .leading, spacing: 8) {
+                    Label("Rides without reception", systemImage: "arrow.down.circle")
+                        .font(.headline)
+                    Text("Download a saved ride before you leave. You can follow it offline, and OSM directions can reroute within the downloaded area.")
+                }
+            }
+            .frame(maxWidth: 520, alignment: .leading)
+            .padding(24)
+            .frame(maxWidth: .infinity)
+        }
+        .safeAreaInset(edge: .bottom) {
+            Button {
+                hasSeenWelcome = true
+            } label: {
+                Text("Get started")
+                    .fontWeight(.semibold)
+                    .frame(maxWidth: 520)
+            }
+            .buttonStyle(.borderedProminent)
+            .controlSize(.large)
+            .padding()
+            .frame(maxWidth: .infinity)
+            .background(.regularMaterial)
+        }
     }
 
     private var mainContent: some View {
@@ -378,7 +457,7 @@ struct ContentView: View {
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
                     .clipped()
 
-                if !navigating, let route {
+                if !navigating, activeOfflineRide == nil, let route {
                     RouteElevationView(polyline: route.polyline, routeDistance: route.distance)
                         .id(route.id)
                 }
@@ -409,7 +488,7 @@ struct ContentView: View {
         }
         .onAppear {
 
-            gps.start()
+            if hasSeenWelcome { gps.start() }
 
             if planningRegion == nil {
                 setPlanningRegion(center: demoStart, metres: 12000)
@@ -418,11 +497,6 @@ struct ContentView: View {
         .onReceive(
             gps.$location.compactMap { $0 }
         ) { location in
-
-            if !offeredOSMLocation, !osmPreparation.isReady {
-                offeredOSMLocation = true
-                Task { await osmPreparation.offer(location.coordinate) }
-            }
 
             if navigating {
                 updateNavigation(location)
@@ -433,7 +507,6 @@ struct ContentView: View {
                 setPlanningRegion(center: location.coordinate, metres: 1500)
             }
         }
-        .task { await osmPreparation.restore() }
         .onChange(of: customStart.map { [$0.location.coordinate.latitude, $0.location.coordinate.longitude] }) {
             if gps.location == nil, let customStart {
                 Task { await osmPreparation.offer(customStart.location.coordinate) }
@@ -1056,6 +1129,11 @@ struct ContentView: View {
             }
 
             routeEstimate(route)
+            if activeOfflineRide != nil {
+                Label("Available offline", systemImage: "checkmark.circle")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
             if route.fixedTrack {
                 Text("GPX track · Follow the saved line")
                     .font(.caption).foregroundStyle(.secondary)
@@ -1155,13 +1233,14 @@ struct ContentView: View {
                 }
             }
             .task(id: options.map(\.id)) {
+                guard activeOfflineRide == nil else { return }
                 await loadTerrain(for: options)
             }
             .task(id: options.map(\.id)) {
                 await loadSurfaces(for: options)
             }
             .task(id: thumbnailRouteID) {
-                guard let thumbnailRouteID, routeThumbnailMap?.routeID != thumbnailRouteID else { return }
+                guard activeOfflineRide == nil, let thumbnailRouteID, routeThumbnailMap?.routeID != thumbnailRouteID else { return }
                 if let snapshot = try? await RouteThumbnail.makeSnapshot(bounds: thumbnailBounds),
                    !Task.isCancelled {
                     routeThumbnailMap = (thumbnailRouteID, snapshot)
@@ -1295,16 +1374,53 @@ struct ContentView: View {
     }
 
     private func removeSavedRoutes(_ offsets: IndexSet) throws {
+        let removed = offsets.map { savedRoutes[$0] }
+        guard removed.allSatisfy({ offlineDownloads[$0.id] == nil }) else { return }
         var updated = savedRoutes
         updated.remove(atOffsets: offsets)
         try SavedRideRoute.save(updated)
         savedRoutes = updated
+        for record in removed {
+            offlineRideIDs.remove(record.id)
+            if activeOfflineRide == record.id { clearRoute() }
+            try OfflineRide.remove(record.id)
+        }
     }
 
-    private func openSavedRoute(_ record: SavedRideRoute) {
+    private func downloadSavedRide(_ record: SavedRideRoute) async throws {
+        guard offlineDownloads[record.id] == nil else { return }
+        offlineDownloads[record.id] = "Preparing offline ride…"
+        defer { offlineDownloads[record.id] = nil }
+        let speed = eBikeMode ? Double(eBikeCruisingSpeed) : nil
+        try await osmRouter.downloadRide(record, preferredProfile: preferredOSMProfile, speed: speed) { message in
+            await MainActor.run { offlineDownloads[record.id] = message }
+        }
+        offlineRideIDs.insert(record.id)
+    }
+
+    private func removeOfflineRide(_ record: SavedRideRoute) throws {
+        try OfflineRide.remove(record.id)
+        offlineRideIDs.remove(record.id)
+        if activeOfflineRide == record.id { openSavedRoute(record, useOffline: false) }
+    }
+
+    private func openSavedRoute(_ original: SavedRideRoute, useOffline: Bool) {
+        let record: SavedRideRoute
+        do {
+            if useOffline {
+                record = try OfflineRide.load(original.id)
+            } else {
+                record = original
+            }
+        } catch {
+            offlineRideIDs.remove(original.id)
+            errorMessage = "The offline copy couldn’t be opened. Download this ride again."
+            return
+        }
         guard let start = record.points.first else { return }
         clearRoute()
         openedSavedRoute = true
+        activeOfflineRide = useOffline ? record.id : nil
         waypoints = record.waypoints
         routeWaypointPlan = record.waypoints
         pinnedDestination = record.destination
@@ -1313,7 +1429,10 @@ struct ContentView: View {
         startText = "Saved starting point"
         customStart = start.mapItem
         previewStartCoordinate = start.coordinate
-        let restored = record.bikeRoute
+        var restored = record.bikeRoute
+        if useOffline, !record.fixedTrack {
+            restored.graph = OfflineRide.graph(for: record.id)
+        }
         routeOptions = [restored]
         selectRoute(restored)
     }
@@ -1885,9 +2004,22 @@ struct ContentView: View {
                 if !Task.isCancelled { rerouteTask = nil }
             }
             do {
-                let options = try await cyclingRoutes(from: location.coordinate, to: destination, via: pendingWaypoints,
+                let options: [BikeRoute]
+                if let activeOfflineRide {
+                    let locations = [RoutePoint(location.coordinate)] + pendingWaypoints.map(\.point) +
+                        [RoutePoint(destination.location.coordinate)]
+                    let speed = eBikeMode ? Double(eBikeCruisingSpeed) : nil
+                    let replacement = try await osmRouter.offlineRoute(
+                        locations: locations, waypointNames: pendingWaypoints.map(\.name),
+                        graph: OfflineRide.graph(for: activeOfflineRide),
+                        profile: route.profiles.first ?? preferredOSMProfile, speed: speed
+                    )
+                    options = [replacement]
+                } else {
+                    options = try await cyclingRoutes(from: location.coordinate, to: destination, via: pendingWaypoints,
                                                       usingOSM: route.usesOpenStreetMap,
                                                       selectedProfile: route.profiles.first)
+                }
                 guard !Task.isCancelled, navigating, remainingWaypoints == pendingWaypoints else { return }
                 let index = preferredRouteIndex(in: options)
                 guard options.indices.contains(index) else {
@@ -1916,9 +2048,15 @@ struct ContentView: View {
                 }
             } catch {
                 guard !Task.isCancelled, navigating else { return }
-                rerouteMessage = "Couldn’t update the route. Retrying if you remain off route."
-                guidance.publish(instruction: "Couldn’t update the route", distance: nil,
-                                 symbol: "exclamationmark.triangle")
+                if activeOfflineRide != nil {
+                    rerouteMessage = "Return to the downloaded route."
+                    guidance.publish(instruction: "Return to the downloaded route", distance: nil,
+                                     symbol: "exclamationmark.triangle")
+                } else {
+                    rerouteMessage = "Couldn’t update the route. Retrying if you remain off route."
+                    guidance.publish(instruction: "Couldn’t update the route", distance: nil,
+                                     symbol: "exclamationmark.triangle")
+                }
             }
         }
     }
@@ -1991,6 +2129,7 @@ struct ContentView: View {
         arrived = false
         route = nil
         openedSavedRoute = false
+        activeOfflineRide = nil
         routeWaypointPlan = []
         previewStartCoordinate = nil
         routeOptions = []
