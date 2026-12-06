@@ -222,6 +222,7 @@ struct ContentView: View {
     @FocusState private var focusedAddress: AddressField?
     @Environment(\.verticalSizeClass) private var verticalSizeClass
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     @State private var startText = ""
     @State private var customStart: MKMapItem?
     @State private var showingFavourites = false
@@ -336,8 +337,9 @@ struct ContentView: View {
             }
         }
         .sheet(isPresented: $showingRideOptions) {
-            RideOptionsView(profile: $preferredOSMProfile, preferGentlerClimbs: $preferGentlerClimbs,
-                            eBike: $eBikeMode, cruisingSpeed: $eBikeCruisingSpeed, useOSM: useOSMRouting)
+            RideOptionsView(prefersOSM: $prefersOSMRouting, avoidHighways: $avoidHighways,
+                            profile: $preferredOSMProfile, preferGentlerClimbs: $preferGentlerClimbs,
+                            eBike: $eBikeMode, cruisingSpeed: $eBikeCruisingSpeed, osmReady: osmPreparation.isReady)
         }
         .onChange(of: showingRideOptions) { wasShowing, isShowing in
             if wasShowing && !isShowing { refreshPreview() }
@@ -431,11 +433,8 @@ struct ContentView: View {
         .sheet(isPresented: $showingRouteDetails) {
             routeDetails
         }
-        .onChange(of: avoidHighways) {
-            refreshPreview()
-        }
         .onChange(of: useOSMRouting) {
-            refreshPreview()
+            if !showingRideOptions { refreshPreview() }
         }
         .sheet(isPresented: $showingFavourites) {
             favouritesSheet
@@ -540,9 +539,9 @@ struct ContentView: View {
                     focusedAddress = nil
                     showingFavourites = true
                 } label: {
-                    Label("Favourites", systemImage: "star")
-                        .font(.subheadline.weight(.semibold))
+                    plannerToolbarIcon("star.fill", label: "Favourites")
                 }
+                .buttonStyle(.plain)
                 .disabled(calculating)
 
                 Menu {
@@ -555,12 +554,7 @@ struct ContentView: View {
                         showingRideOptions = true
                     }
                 } label: {
-                    Image(systemName: "gearshape.fill")
-                        .font(.subheadline.weight(.semibold))
-                        .foregroundStyle(.white)
-                        .frame(width: 36, height: 36)
-                        .background(.blue, in: RoundedRectangle(cornerRadius: 10))
-                        .accessibilityLabel("Settings")
+                    plannerToolbarIcon("gearshape.fill", label: "Settings")
                 }
                 .disabled(calculating)
             }
@@ -569,28 +563,14 @@ struct ContentView: View {
             addressInput(.destination, text: $destinationText)
 
             if focusedAddress == nil {
-                ViewThatFits(in: .horizontal) {
-                    HStack(spacing: 16) {
-                        routingPreferences
-                    }
-                    VStack(alignment: .leading, spacing: 2) {
-                        routingPreferences
-                    }
-                }
-                .disabled(calculating)
+                activeRouteSettingsSummary
                 osmDownloadStatus
-                plannerSummary
+                if !waypoints.isEmpty {
+                    waypointCountButton.disabled(calculating)
+                }
             }
 
-            ViewThatFits(in: .horizontal) {
-                HStack(spacing: 10) {
-                    routePlanningActions
-                }
-                VStack(alignment: .leading, spacing: 6) {
-                    routePlanningActions
-                }
-            }
-            .frame(maxWidth: .infinity, alignment: .leading)
+            routePlanningActions
 
             if gps.location == nil && !hasCustomStart && focusedAddress == nil {
                 Label("No GPS yet. Preview uses central Adelaide.", systemImage: "location.slash")
@@ -603,28 +583,56 @@ struct ContentView: View {
         .background(.regularMaterial)
     }
 
-    @ViewBuilder
+    private func plannerToolbarIcon(_ symbol: String, label: String) -> some View {
+        Image(systemName: symbol)
+            .font(.subheadline.weight(.semibold))
+            .foregroundStyle(.white)
+            .frame(width: 36, height: 36)
+            .background(.blue, in: RoundedRectangle(cornerRadius: 10))
+            .accessibilityLabel(label)
+    }
+
     private var routePlanningActions: some View {
-        previewRouteButton
-        if focusedAddress == nil && !calculating && !routeOptions.isEmpty {
-            routeDetailsButton
+        let showsRouteDetails = focusedAddress == nil && !calculating && !routeOptions.isEmpty
+        let layout = dynamicTypeSize.isAccessibilitySize
+            ? AnyLayout(VStackLayout(alignment: .leading, spacing: 6))
+            : AnyLayout(HStackLayout(spacing: 10))
+
+        return layout {
+            previewRouteButton(expands: showsRouteDetails)
+            if showsRouteDetails {
+                routeDetailsButton
+            }
         }
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    private var activeRouteSettings: [String] {
+        var settings: [String] = []
+        if useOSMRouting {
+            settings.append("OSM routing · \(preferredOSMProfile.rawValue)")
+        } else if avoidHighways {
+            settings.append("Avoid highways")
+        }
+        if preferGentlerClimbs { settings.append("Prefer gentler climbs") }
+        if eBikeMode { settings.append("E-bike") }
+        return settings
     }
 
     @ViewBuilder
-    private var plannerSummary: some View {
-        if !waypoints.isEmpty || eBikeMode || preferGentlerClimbs {
-            ViewThatFits(in: .horizontal) {
-                HStack(spacing: 10) {
-                    if !waypoints.isEmpty { waypointCountButton }
-                    ridePreferenceBadges
-                }
-                VStack(alignment: .leading, spacing: 4) {
-                    if !waypoints.isEmpty { waypointCountButton }
-                    ridePreferenceBadges
+    private var activeRouteSettingsSummary: some View {
+        let settings = activeRouteSettings
+        if !settings.isEmpty {
+            VStack(alignment: .leading, spacing: 2) {
+                Text("Route settings")
+                    .fontWeight(.semibold)
+                    .accessibilityAddTraits(.isHeader)
+                ForEach(settings, id: \.self) { setting in
+                    Text("• \(setting)")
                 }
             }
-            .disabled(calculating)
+            .font(.subheadline)
+            .foregroundStyle(Color.accentColor)
         }
     }
 
@@ -646,17 +654,6 @@ struct ContentView: View {
         .accessibilityHint("Open the waypoint list to search or reorder stops")
     }
 
-    @ViewBuilder
-    private var ridePreferenceBadges: some View {
-        if eBikeMode || preferGentlerClimbs {
-            HStack(spacing: 10) {
-                if eBikeMode { Text("E-bike") }
-                if preferGentlerClimbs { Text("Gentler climbs") }
-            }
-            .font(.caption)
-        }
-    }
-
     private var previewActionLabel: some View {
         HStack(spacing: 6) {
             Image(systemName: "bicycle")
@@ -665,49 +662,30 @@ struct ContentView: View {
         .font(.subheadline.weight(.semibold))
     }
 
-    private var previewRouteButton: some View {
+    private func previewRouteButton(expands: Bool) -> some View {
         Button {
             Task { await calculateRoute() }
         } label: {
-            if calculating {
-                HStack(spacing: 6) {
-                    ProgressView().tint(.white)
-                    Text(routeProgress)
+            Group {
+                if calculating {
+                    HStack(spacing: 6) {
+                        ProgressView().tint(.white)
+                        Text(routeProgress)
+                    }
+                    .font(.subheadline.weight(.semibold))
+                } else {
+                    previewActionLabel
                 }
-                .font(.subheadline.weight(.semibold))
-            } else {
-                previewActionLabel
             }
+            .frame(maxWidth: expands ? .infinity : nil)
         }
         .buttonStyle(PlanningPillStyle(foreground: .white, background: .accentColor))
         .disabled(calculating || destinationText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
     }
 
     @ViewBuilder
-    private var routingPreferences: some View {
-        compactToggle("OSM routing", isOn: Binding(get: { useOSMRouting }, set: { prefersOSMRouting = $0 }))
-            .disabled(!osmPreparation.isReady)
-            .accessibilityHint(osmPreparation.isReady ? "Uses downloaded Geofabrik data" : "Available after the regional download")
-        if useOSMRouting {
-            Button {
-                showingRideOptions = true
-            } label: {
-                Label(preferredOSMProfile.rawValue, systemImage: "slider.horizontal.3")
-                    .font(.subheadline)
-                    .fixedSize()
-            }
-        } else {
-            compactToggle("Avoid highways", isOn: $avoidHighways)
-        }
-    }
-
-    @ViewBuilder
     private var osmDownloadStatus: some View {
         switch osmPreparation.status {
-        case .waiting:
-            Text("OSM download starts once your location is available or you choose a starting point.")
-                .font(.caption)
-                .foregroundStyle(.secondary)
         case .finding:
             ProgressView("Finding OSM data for this area…")
                 .font(.caption)
@@ -734,27 +712,8 @@ struct ContentView: View {
                 Button("Retry") { Task { await osmPreparation.retry() } }
                     .font(.caption.weight(.semibold))
             }
-        case .ready:
+        case .waiting, .ready:
             EmptyView()
-        }
-    }
-
-    private func compactToggle(_ title: String, isOn: Binding<Bool>) -> some View {
-        HStack(spacing: 10) {
-            Button {
-                isOn.wrappedValue.toggle()
-            } label: {
-                Text(title)
-                    .font(.subheadline)
-                    .fixedSize(horizontal: true, vertical: false)
-            }
-            .buttonStyle(.plain)
-            .accessibilityHidden(true)
-            Toggle(title, isOn: isOn)
-                .labelsHidden()
-                .toggleStyle(.switch)
-                .scaleEffect(0.76, anchor: .trailing)
-                .frame(width: 52, height: 33, alignment: .trailing)
         }
     }
 
@@ -1070,12 +1029,15 @@ struct ContentView: View {
     }
 
     private var routeDetailsButton: some View {
-        Button(routeOptions.count > 1 ? "Alternative routes" : "Route details") {
+        Button {
             showingRouteDetails = true
+        } label: {
+            Text(routeOptions.count > 1 ? "Alternative routes" : "Route details")
+                .multilineTextAlignment(.center)
+                .frame(maxWidth: .infinity)
         }
         .font(.subheadline.weight(.semibold))
         .buttonStyle(PlanningPillStyle(foreground: .accentColor, background: .accentColor.opacity(0.12)))
-        .fixedSize(horizontal: true, vertical: false)
     }
 
 

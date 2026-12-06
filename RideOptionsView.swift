@@ -2,15 +2,30 @@ import SwiftUI
 
 struct RideOptionsView: View {
     @Environment(\.dismiss) private var dismiss
+    @Binding var prefersOSM: Bool
+    @Binding var avoidHighways: Bool
     @Binding var profile: OSMRouteProfile
     @Binding var preferGentlerClimbs: Bool
     @Binding var eBike: Bool
     @Binding var cruisingSpeed: Int
-    let useOSM: Bool
+    let osmReady: Bool
+
+    private var useOSM: Bool { prefersOSM && osmReady }
 
     var body: some View {
         NavigationStack {
             Form {
+                Section {
+                    Toggle("OSM routing", isOn: Binding(get: { useOSM }, set: { prefersOSM = $0 }))
+                        .disabled(!osmReady)
+                    if !useOSM {
+                        Toggle("Avoid highways", isOn: $avoidHighways)
+                    }
+                } footer: {
+                    if !osmReady {
+                        Text("OSM routing is available after the regional download. Allow location access or choose a starting point to begin.")
+                    }
+                }
                 if useOSM {
                     Section {
                         Picker("Preferred route", selection: $profile) {
