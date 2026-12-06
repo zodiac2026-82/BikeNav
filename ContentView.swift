@@ -645,18 +645,22 @@ struct ContentView: View {
                 .buttonStyle(.plain)
                 .disabled(calculating)
 
-                Menu {
-                    Button("Saved routes", systemImage: "folder") {
-                        focusedAddress = nil
-                        showingSavedRoutes = true
-                    }
-                    Button("Ride preferences", systemImage: "slider.horizontal.3") {
-                        focusedAddress = nil
-                        showingRideOptions = true
-                    }
+                Button {
+                    focusedAddress = nil
+                    showingSavedRoutes = true
                 } label: {
-                    plannerToolbarIcon("gearshape.fill", label: "Settings")
+                    plannerToolbarIcon("bookmark", label: "Saved routes")
                 }
+                .buttonStyle(.plain)
+                .disabled(calculating)
+
+                Button {
+                    focusedAddress = nil
+                    showingRideOptions = true
+                } label: {
+                    plannerToolbarIcon("gearshape.fill", label: "Ride preferences")
+                }
+                .buttonStyle(.plain)
                 .disabled(calculating)
             }
 
