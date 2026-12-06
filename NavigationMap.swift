@@ -16,11 +16,13 @@ struct NavigationMap: UIViewRepresentable {
     func makeCoordinator() -> Coordinator { Coordinator() }
 
     func makeUIView(context: Context) -> MKMapView {
-        let map = MKMapView()
+        let map = NavigationMapView()
         map.preferredConfiguration = MKStandardMapConfiguration(elevationStyle: .realistic)
         map.showsCompass = true
         map.showsScale = true
-        context.coordinator.attach(to: map)
+        let coordinator = context.coordinator
+        coordinator.attach(to: map)
+        map.onSizeChange = { [weak coordinator] in coordinator?.mapDidResize() }
         return map
     }
 
@@ -35,8 +37,22 @@ struct NavigationMap: UIViewRepresentable {
         map.delegate = nil
     }
 
+    private final class NavigationMapView: MKMapView {
+        var onSizeChange: (() -> Void)?
+        private var lastSize = CGSize.zero
+
+        override func layoutSubviews() {
+            super.layoutSubviews()
+            guard bounds.size != lastSize else { return }
+            lastSize = bounds.size
+            onSizeChange?()
+        }
+    }
+
     final class Coordinator: NSObject, MKMapViewDelegate, UIGestureRecognizerDelegate {
-        private static let defaultCameraDistance: CLLocationDistance = 650
+        private static let defaultCameraDistance: CLLocationDistance = 520
+        private static let cameraPitch: CGFloat = 50
+        private static let riderAnchor: CGFloat = 0.85
         private weak var map: MKMapView?
         private var frames: CADisplayLink?
         private var route: MKPolyline?
@@ -53,6 +69,7 @@ struct NavigationMap: UIViewRepresentable {
         private var isPinching = false
         private var keepsPinchZoom = false
         private var zoomResetRequest = 0
+        private var lookAheadRatio: Double?
 
         func attach(to map: MKMapView) {
             self.map = map
@@ -72,6 +89,12 @@ struct NavigationMap: UIViewRepresentable {
         func stop() {
             frames?.invalidate()
             frames = nil
+        }
+
+        func mapDidResize() {
+            lookAheadRatio = nil
+            guard !isPinching, let map, let position else { return }
+            applyCamera(on: map, at: position)
         }
 
         func update(route: MKPolyline?, destination coordinate: CLLocationCoordinate2D?, location: CLLocation?,
@@ -179,7 +202,11 @@ struct NavigationMap: UIViewRepresentable {
                 isPinching = true
                 keepsPinchZoom = true
             case .ended, .cancelled, .failed:
+                let wasPinching = isPinching
                 isPinching = false
+                if wasPinching, let map, let position {
+                    applyCamera(on: map, at: position)
+                }
             default:
                 break
             }
@@ -191,11 +218,35 @@ struct NavigationMap: UIViewRepresentable {
         }
 
         private func applyCamera(on map: MKMapView, at position: MKMapPoint) {
+            rider.coordinate = position.coordinate
+            guard !map.bounds.isEmpty else { return }
             // Read MapKit's current distance so heading and GPS updates keep the user's zoom.
             let distance = keepsPinchZoom ? map.camera.centerCoordinateDistance : Self.defaultCameraDistance
-            map.setCamera(MKMapCamera(lookingAtCenter: position.coordinate, fromDistance: distance,
-                                      pitch: 50, heading: heading), animated: false)
-            rider.coordinate = position.coordinate
+            if lookAheadRatio == nil {
+                // Measure the 3D projection once per viewport size, then use a single camera update per frame.
+                let reference = MKMapCamera(lookingAtCenter: position.coordinate, fromDistance: distance,
+                                            pitch: Self.cameraPitch, heading: heading)
+                map.setCamera(reference, animated: false)
+                let bounds = map.bounds
+                let anchorY = max(bounds.midY, min(bounds.minY + bounds.height * Self.riderAnchor, bounds.maxY - 28))
+                let center = map.convert(CGPoint(x: bounds.midX, y: bounds.midY), toCoordinateFrom: map)
+                let anchor = map.convert(CGPoint(x: bounds.midX, y: anchorY), toCoordinateFrom: map)
+                if CLLocationCoordinate2DIsValid(center), CLLocationCoordinate2DIsValid(anchor) {
+                    let centerLocation = CLLocation(latitude: center.latitude, longitude: center.longitude)
+                    let anchorLocation = CLLocation(latitude: anchor.latitude, longitude: anchor.longitude)
+                    let ratio = centerLocation.distance(from: anchorLocation) / map.camera.centerCoordinateDistance
+                    if ratio.isFinite, ratio > 0 { lookAheadRatio = ratio }
+                }
+            }
+
+            let radians = heading * .pi / 180
+            let world = MKMapRect.world
+            let offset = distance * (lookAheadRatio ?? 0) * MKMapPointsPerMeterAtLatitude(position.coordinate.latitude)
+            let x = (position.x + offset * sin(radians) + world.width).truncatingRemainder(dividingBy: world.width)
+            let y = min(world.maxY, max(world.minY, position.y - offset * cos(radians)))
+            let center = MKMapPoint(x: x, y: y).coordinate
+            map.setCamera(MKMapCamera(lookingAtCenter: center, fromDistance: distance,
+                                      pitch: Self.cameraPitch, heading: heading), animated: false)
             orientArrow(in: map)
         }
 
