@@ -22,6 +22,10 @@ struct BikeRoute {
     var surface: RouteSurface?
     var fixedTrack = false
     var usesLearnedDetours = false
+    var isLoop = false
+    var loopCheckpoints: [RideWaypoint] = []
+    var loopBacktracking: Double?
+
 
     var points: [RoutePoint] {
         UnsafeBufferPointer(start: polyline.points(), count: polyline.pointCount)

@@ -60,6 +60,7 @@ struct NavigationMap: UIViewRepresentable {
         private weak var map: MKMapView?
         private var frames: CADisplayLink?
         private var route: MKPolyline?
+        private var routeCasing: MKPolyline?
         private var destination: MKPointAnnotation?
         private let rider = MKPointAnnotation()
 
@@ -121,8 +122,14 @@ struct NavigationMap: UIViewRepresentable {
             }
             if self.route !== route {
                 if let previous = self.route { map.removeOverlay(previous) }
+                if let routeCasing { map.removeOverlay(routeCasing) }
                 self.route = route
-                if let route { map.addOverlay(route, level: .aboveRoads) }
+                routeCasing = nil
+                if let route {
+                    let casing = MKPolyline(points: route.points(), count: route.pointCount)
+                    routeCasing = casing
+                    map.addOverlays([casing, route], level: .aboveRoads)
+                }
             }
             if let coordinate {
                 if let destination {
@@ -301,8 +308,9 @@ struct NavigationMap: UIViewRepresentable {
         func mapView(_ mapView: MKMapView, rendererFor overlay: MKOverlay) -> MKOverlayRenderer {
             guard let line = overlay as? MKPolyline else { return MKOverlayRenderer(overlay: overlay) }
             let renderer = MKPolylineRenderer(polyline: line)
-            renderer.strokeColor = .systemBlue
-            renderer.lineWidth = 6
+            let isCasing = line === routeCasing
+            renderer.strokeColor = isCasing ? UIColor.white : UIColor.systemBlue
+            renderer.lineWidth = isCasing ? 10 : 6
             renderer.lineJoin = .round
             renderer.lineCap = .round
             return renderer

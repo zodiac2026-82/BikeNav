@@ -226,7 +226,7 @@ actor GeofabrikRouter {
                                          }, distance: replacement.distance, expectedTime: replacement.expectedTravelTime,
                                          destination: saved.destination, waypoints: saved.waypoints,
                                          legEnds: replacement.legEnds, usesOpenStreetMap: true,
-                                         profiles: replacement.profiles)
+                                         profiles: replacement.profiles, isLoop: saved.isLoop)
             }
         }
         try Task.checkCancellation()
@@ -245,6 +245,11 @@ actor GeofabrikRouter {
         let trip = try await calculate(locations: locations, using: graph, profile: profile,
                                        speed: speed, trace: RoutingTrace(preview: false))
         return try makeRoute(trip, profile: profile, graph: graph, waypointNames: waypointNames)
+    }
+
+    func prepareLoopGraph(covering bounds: MKMapRect, progress: (String) async -> Void) async throws -> URL {
+        try await graphDirectory(covering: Window(bounds, buffer: 4000), core: Window(bounds, buffer: 0),
+                                 trace: RoutingTrace(preview: false), progress: progress)
     }
 
     private func configPath() throws -> String {

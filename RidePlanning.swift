@@ -76,6 +76,7 @@ struct SavedRideRoute: Codable, Identifiable, Sendable {
     var profiles: [OSMRouteProfile] = []
     var surface: RouteSurface?
     var fixedTrack = false
+    var isLoop: Bool?
 
     private static var file: URL {
         URL.applicationSupportDirectory.appendingPathComponent("BikeNav-saved-routes.json")
@@ -92,10 +93,13 @@ struct SavedRideRoute: Codable, Identifiable, Sendable {
     }
 
     var bikeRoute: BikeRoute {
-        BikeRoute(distance: distance, expectedTravelTime: expectedTime,
+        var route = BikeRoute(distance: distance, expectedTravelTime: expectedTime,
                   points: points, steps: cues.map { .init(instructions: $0.instructions, end: $0.end.coordinate) },
                   name: name, usesOpenStreetMap: usesOpenStreetMap, profiles: profiles,
                   legEnds: legEnds, surface: surface, fixedTrack: fixedTrack)
+        route.isLoop = isLoop == true
+        if route.isLoop { route.loopCheckpoints = waypoints }
+        return route
     }
 }
 

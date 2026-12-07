@@ -14,6 +14,7 @@ targets:
       - BikeRoute.swift
       - RidePlanning.swift
       - LearnedRideRoutes.swift
+      - LoopRidePlanner.swift
       - GPXRoute.swift
       - RouteLibraryView.swift
       - WaypointPlanner.swift
