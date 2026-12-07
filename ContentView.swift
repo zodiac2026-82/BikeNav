@@ -236,6 +236,12 @@ struct ContentView: View {
     @State private var loopDistanceText = "25"
     @State private var customStart: MKMapItem?
     @State private var showingFavourites = false
+    @State private var showingRideHistory = false
+    @State private var completedRide: RideRecord?
+    @State private var rideRecording: RideRecording?
+    @State private var rideHistory: [RideRecord] = []
+    @State private var rideHistoryError: String?
+    private let rideHistoryStore = RideHistoryStore()
     @State private var favouriteToAdd: FavouriteDestination?
     @State private var favouriteToRename: FavouriteDestination?
     @ScaledMetric(relativeTo: .largeTitle) private var turnDistanceSize: CGFloat = 43
@@ -349,6 +355,18 @@ struct ContentView: View {
 
     var body: some View {
         mainContent
+        .sheet(item: $completedRide) { ride in
+            FinishedRideView(ride: ride) {
+                rideHistory = try rideHistoryStore.saving(ride)
+                rideHistoryError = nil
+            }
+        }
+        .sheet(isPresented: $showingRideHistory) {
+            RideHistoryView(rides: rideHistory, loadError: rideHistoryError) { id in
+                rideHistory = try rideHistoryStore.deleting(id)
+                rideHistoryError = nil
+            }
+        }
         .sheet(isPresented: $showingSavedRoutes) {
             RouteLibraryView(routes: savedRoutes, offlineIDs: offlineRideIDs, downloads: offlineDownloads,
                              open: openSavedRoute, add: addSavedRoute, remove: removeSavedRoutes,
@@ -673,6 +691,22 @@ struct ContentView: View {
                     showingRideOptions = true
                 } label: {
                     plannerToolbarIcon("gearshape.fill", label: "Ride preferences")
+                }
+                .buttonStyle(.plain)
+                .disabled(calculating)
+
+                Button {
+                    focusedAddress = nil
+                    loopDistanceFocused = false
+                    do {
+                        rideHistory = try rideHistoryStore.load()
+                        rideHistoryError = nil
+                    } catch {
+                        rideHistoryError = "BikeNav couldn’t load your ride history."
+                    }
+                    showingRideHistory = true
+                } label: {
+                    plannerToolbarIcon("clock.arrow.circlepath", label: "Ride history")
                 }
                 .buttonStyle(.plain)
                 .disabled(calculating)
@@ -2213,6 +2247,7 @@ struct ContentView: View {
         currentStep = 0
         arrived = false
         preRideLoop = route.isLoop ? (route, routeOptions, previewStartCoordinate) : nil
+        rideRecording = RideRecording(name: route.isLoop ? "Loop ride" : (destination?.name ?? "Bike ride"))
         rideProgress = RideProgress(polyline: route.polyline)
         routeLearning = learnMyRoutes && !route.fixedTrack ? RouteLearningRide(route: route) : nil
         remainingWaypoints = routeWaypointPlan
@@ -2235,6 +2270,7 @@ struct ContentView: View {
 
         guard navigating else { return }
 
+        rideRecording?.record(location)
         routeLearning?.observe(location)
         let distanceFromRoute = rideProgress?.update(with: MKMapPoint(location.coordinate))
         visitWaypointIfNeeded(from: location, distanceFromRoute: distanceFromRoute)
@@ -2451,7 +2487,9 @@ struct ContentView: View {
     // MARK: - Stop Navigation
 
     private func stopNavigation() {
-
+        guard navigating else { return }
+        let finishedRide = rideRecording?.finish(arrived: arrived)
+        rideRecording = nil
         if let observations = routeLearning?.observations, !observations.isEmpty {
             var saved = (try? JSONDecoder().decode([LearnedDetour].self, from: learnedDetoursData)) ?? []
             LearnedDetour.record(observations, in: &saved)
@@ -2471,6 +2509,7 @@ struct ContentView: View {
         }
         preRideLoop = nil
         previewFitRequest += 1
+        completedRide = finishedRide
     }
 
 
@@ -2499,6 +2538,7 @@ struct ContentView: View {
         navigating = false
         arrived = false
         route = nil
+        rideRecording = nil
         preRideLoop = nil
         routeLearning = nil
         openedSavedRoute = false
@@ -2903,13 +2943,25 @@ private struct RouteOverviewMap: UIViewRepresentable {
 }
 
 
-private struct RouteThumbnail: View {
+struct RouteThumbnail: View {
     static let size = CGSize(width: 104, height: 72)
-    let polyline: MKPolyline
+    let segments: [MKPolyline]
     let bounds: MKMapRect
     let snapshot: MKMapSnapshotter.Snapshot?
+    let displaySize: CGSize
 
-    static func makeSnapshot(bounds: MKMapRect) async throws -> MKMapSnapshotter.Snapshot {
+    init(polyline: MKPolyline, bounds: MKMapRect, snapshot: MKMapSnapshotter.Snapshot?) {
+        self.init(segments: [polyline], bounds: bounds, snapshot: snapshot, displaySize: Self.size)
+    }
+
+    init(segments: [MKPolyline], bounds: MKMapRect, snapshot: MKMapSnapshotter.Snapshot?, displaySize: CGSize) {
+        self.segments = segments
+        self.bounds = bounds
+        self.snapshot = snapshot
+        self.displaySize = displaySize
+    }
+
+    static func makeSnapshot(bounds: MKMapRect, size: CGSize = RouteThumbnail.size) async throws -> MKMapSnapshotter.Snapshot {
         let options = MKMapSnapshotter.Options()
         options.size = size
         options.preferredConfiguration = MKStandardMapConfiguration(elevationStyle: .flat, emphasisStyle: .muted)
@@ -2932,8 +2984,7 @@ private struct RouteThumbnail: View {
 
     var body: some View {
         Canvas { context, size in
-            let points = UnsafeBufferPointer(start: polyline.points(), count: polyline.pointCount)
-            guard let first = points.first, let last = points.last, !bounds.isNull else { return }
+            guard !bounds.isNull else { return }
 
             let inset: CGFloat = 8
             let scale = min((size.width - 2 * inset) / max(1, bounds.width),
@@ -2945,22 +2996,30 @@ private struct RouteThumbnail: View {
             }
 
             var path = Path()
-            path.move(to: project(first))
-            for point in points.dropFirst() {
-                path.addLine(to: project(point))
+            var start: CGPoint?
+            var end: CGPoint?
+            for segment in segments {
+                let points = UnsafeBufferPointer(start: segment.points(), count: segment.pointCount)
+                guard let first = points.first, let last = points.last else { continue }
+                let segmentStart = project(first)
+                if start == nil { start = segmentStart }
+                end = project(last)
+                path.move(to: segmentStart)
+                for point in points.dropFirst() {
+                    path.addLine(to: project(point))
+                }
             }
+            guard let start, let end else { return }
             context.stroke(path, with: .color(.white.opacity(0.9)),
                            style: StrokeStyle(lineWidth: 4, lineCap: .round, lineJoin: .round))
             context.stroke(path, with: .color(.blue), style: StrokeStyle(lineWidth: 2.5, lineCap: .round, lineJoin: .round))
 
-            let start = project(first)
-            let end = project(last)
             context.fill(Path(ellipseIn: CGRect(x: start.x - 2.5, y: start.y - 2.5, width: 5, height: 5)),
                          with: .color(.green))
             context.fill(Path(ellipseIn: CGRect(x: end.x - 2.5, y: end.y - 2.5, width: 5, height: 5)),
                          with: .color(.red))
         }
-        .frame(width: Self.size.width, height: Self.size.height)
+        .frame(width: displaySize.width, height: displaySize.height)
         .background {
             if let snapshot {
                 Image(uiImage: snapshot.image).resizable()

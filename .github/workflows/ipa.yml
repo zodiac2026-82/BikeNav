@@ -40,6 +40,11 @@ jobs:
           swiftc RidePlanning.swift BikeRoute.swift LoopRidePlanner.swift Tests/LoopRidePlannerTests.swift -o "$RUNNER_TEMP/loop-ride-test"
           "$RUNNER_TEMP/loop-ride-test"
 
+      - name: Check ride history
+        run: |
+          swiftc RidePlanning.swift BikeRoute.swift RideHistory.swift Tests/RideHistoryTests.swift -o "$RUNNER_TEMP/ride-history-test"
+          "$RUNNER_TEMP/ride-history-test"
+
       - name: Check Geofabrik region selection
         run: |
           swiftc GeofabrikExtract.swift Tests/GeofabrikExtractTests.swift -o "$RUNNER_TEMP/geofabrik-test"

@@ -13,6 +13,8 @@ targets:
       - OSMPreparation.swift
       - BikeRoute.swift
       - RidePlanning.swift
+      - RideHistory.swift
+      - RideHistoryViews.swift
       - LearnedRideRoutes.swift
       - LoopRidePlanner.swift
       - GPXRoute.swift
