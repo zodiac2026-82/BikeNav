@@ -236,14 +236,14 @@ actor GeofabrikRouter {
     }
 
     func offlineRoute(locations: [RoutePoint], waypointNames: [String], graph: URL,
-                      profile: OSMRouteProfile, speed: Double?) async throws -> BikeRoute {
+                      profile: OSMRouteProfile, speed: Double?, throughStops: Set<Int> = []) async throws -> BikeRoute {
         let metadata = try Data(contentsOf: graph.appendingPathComponent("graph.json"))
         let window = try JSONDecoder().decode(Graph.self, from: metadata).window
         guard locations.allSatisfy({ point in
             (window.south...window.north).contains(point.lat) && (window.west...window.east).contains(point.lon)
         }) else { throw RoutingError.outsideOfflineArea }
         let trip = try await calculate(locations: locations, using: graph, profile: profile,
-                                       speed: speed, trace: RoutingTrace(preview: false))
+                                       speed: speed, trace: RoutingTrace(preview: false), throughStops: throughStops)
         return try makeRoute(trip, profile: profile, graph: graph, waypointNames: waypointNames)
     }
 

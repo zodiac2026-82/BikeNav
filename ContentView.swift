@@ -1861,12 +1861,29 @@ struct ContentView: View {
                 errorMessage = "No cycling loop found near that distance. Try a different start or target distance."
                 return
             }
-            let ranked = await preferGentlerOptions(options)
+            var ranked = await preferGentlerOptions(options)
+            let preferred = preferredRouteIndex(in: ranked)
+            let checkpoints = ranked[preferred].loopCheckpoints
+            if var learned = await learnedPreview(basedOn: ranked[preferred], from: start, to: target,
+                                                   via: checkpoints, localGraph: graph),
+               learned.legEnds.count == checkpoints.count + 1,
+               (0.55...1.55).contains(learned.distance / planner.target) {
+                learned.isLoop = true
+                learned.loopCheckpoints = snappedCheckpoints(checkpoints, on: learned)
+                let candidate = LoopRidePlanner.Candidate(route: learned, start: start)
+                let overlapsAlternative = ranked.enumerated().contains { index, alternative in
+                    index != preferred && candidate.isSimilar(to: LoopRidePlanner.Candidate(route: alternative, start: start))
+                }
+                if !overlapsAlternative {
+                    learned.loopBacktracking = candidate.backtracking
+                    ranked[preferred] = learned
+                }
+            }
             try Task.checkCancellation()
             previewStartCoordinate = start
             destination = target
             routeOptions = ranked
-            selectedRouteIndex = preferredRouteIndex(in: ranked)
+            selectedRouteIndex = preferred
             selectRoute(ranked[selectedRouteIndex])
         } catch is CancellationError {
             return
@@ -1891,12 +1908,16 @@ struct ContentView: View {
         guard route.legEnds.count == stops.count + 1,
               (0.30...2.0).contains(route.distance / planner.target) else { return nil }
         route.isLoop = true
-        route.loopCheckpoints = zip(stops, route.legEnds).map { stop, end in
-            RideWaypoint(id: stop.id, name: stop.name, point: end)
-        }
+        route.loopCheckpoints = snappedCheckpoints(stops, on: route)
         var candidate = LoopRidePlanner.Candidate(route: route, start: planner.start)
         candidate.route.loopBacktracking = candidate.backtracking
         return candidate
+    }
+
+    private func snappedCheckpoints(_ checkpoints: [RideWaypoint], on route: BikeRoute) -> [RideWaypoint] {
+        zip(checkpoints, route.legEnds).map { checkpoint, end in
+            RideWaypoint(id: checkpoint.id, name: checkpoint.name, point: end)
+        }
     }
 
     private func calculateRoute(
@@ -1978,7 +1999,7 @@ struct ContentView: View {
     }
 
     private func learnedPreview(basedOn baseline: BikeRoute, from origin: CLLocationCoordinate2D,
-                                to target: MKMapItem, via waypoints: [RideWaypoint]) async -> BikeRoute? {
+                                to target: MKMapItem, via waypoints: [RideWaypoint], localGraph: URL? = nil) async -> BikeRoute? {
         guard learnMyRoutes,
               let detours = try? JSONDecoder().decode([LearnedDetour].self, from: learnedDetoursData),
               let plan = LearnedRoutePlan(learned: detours, route: baseline, waypoints: waypoints)
@@ -1988,7 +2009,7 @@ struct ContentView: View {
         guard let options = try? await cyclingRoutes(
             from: origin, to: target, via: plan.stops, usingOSM: baseline.usesOpenStreetMap,
             selectedProfile: baseline.profiles.first, shapingIDs: plan.shapingIDs,
-            knownCoverage: baseline.polyline.boundingMapRect
+            knownCoverage: baseline.polyline.boundingMapRect, localGraph: localGraph
         ), var route = options.first,
            (!avoidHighways || route.usesOpenStreetMap || route.hasHighways != true),
            plan.detours.allSatisfy({ $0.follows(route) }) else { return nil }
@@ -2000,19 +2021,29 @@ struct ContentView: View {
     private func cyclingRoutes(
         from coordinate: CLLocationCoordinate2D, to target: MKMapItem, via waypoints: [RideWaypoint],
         usingOSM: Bool, showingProgress: Bool = false, selectedProfile: OSMRouteProfile? = nil,
-        shapingIDs: Set<UUID> = [], knownCoverage: MKMapRect? = nil
+        shapingIDs: Set<UUID> = [], knownCoverage: MKMapRect? = nil, localGraph: URL? = nil
     ) async throws -> [BikeRoute] {
         let stops = waypoints.map(\.mapItem) + [target]
         let origin = RoutePoint(coordinate)
         let speed = eBikeMode ? Double(eBikeCruisingSpeed) : nil
 
         if usingOSM {
+            let locations = [origin] + stops.map { RoutePoint($0.location.coordinate) }
+            let throughStops: Set<Int> = Set(waypoints.enumerated().compactMap { index, waypoint in
+                shapingIDs.contains(waypoint.id) ? index + 1 : nil
+            })
+            let waypointNames = waypoints.filter { !shapingIDs.contains($0.id) }.map(\.name)
+            if let localGraph {
+                let route = try await osmRouter.offlineRoute(locations: locations, waypointNames: waypointNames,
+                                                             graph: localGraph, profile: selectedProfile ?? preferredOSMProfile,
+                                                             speed: speed, throughStops: throughStops)
+                return [route]
+            }
             let trace = RoutingTrace(preview: showingProgress)
             do {
                 if showingProgress { routeProgress = "Finding the download area…" }
                 trace.mark("apple.corridor.start")
                 var area = knownCoverage ?? .null
-                let locations = [origin] + stops.map { RoutePoint($0.location.coordinate) }
                 for location in locations {
                     let point = MKMapPoint(location.coordinate)
                     area = area.union(MKMapRect(x: point.x, y: point.y, width: 1, height: 1))
@@ -2034,10 +2065,6 @@ struct ContentView: View {
                 try Task.checkCancellation()
                 let profiles = selectedProfile.map { [$0] }
                     ?? ([preferredOSMProfile] + OSMRouteProfile.allCases.filter { $0 != preferredOSMProfile })
-                let throughStops: Set<Int> = Set(waypoints.enumerated().compactMap { index, waypoint in
-                    shapingIDs.contains(waypoint.id) ? index + 1 : nil
-                })
-                let waypointNames = waypoints.filter { !shapingIDs.contains($0.id) }.map(\.name)
                 let options = try await osmRouter.routes(locations: locations, waypointNames: waypointNames,
                                                         around: area, profiles: profiles, speed: speed, trace: trace,
                                                         throughStops: throughStops) { message in
