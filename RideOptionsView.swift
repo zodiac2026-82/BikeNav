@@ -46,7 +46,7 @@ struct RideOptionsView: View {
                 Section {
                     Toggle("Learn my routes", isOn: $learnMyRoutes)
                 } footer: {
-                    Text("After you take the same detour on four rides, BikeNav tries it in future route previews. Learned detours stay on this device.")
+                    Text("After you take the same detour on four rides, BikeNav tries it in future route previews. Your learning history is stored on this device.")
                 }
                 Section {
                     Toggle("E-bike", isOn: $eBike)
