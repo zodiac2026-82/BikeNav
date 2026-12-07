@@ -226,7 +226,8 @@ actor GeofabrikRouter {
                                          }, distance: replacement.distance, expectedTime: replacement.expectedTravelTime,
                                          destination: saved.destination, waypoints: saved.waypoints,
                                          legEnds: replacement.legEnds, usesOpenStreetMap: true,
-                                         profiles: replacement.profiles, isLoop: saved.isLoop)
+                                         profiles: replacement.profiles, isLoop: saved.isLoop,
+                                         loopRequiredWaypoints: saved.loopRequiredWaypoints)
             }
         }
         try Task.checkCancellation()

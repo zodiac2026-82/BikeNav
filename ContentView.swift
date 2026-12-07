@@ -240,8 +240,8 @@ struct ContentView: View {
     @State private var favouriteToRename: FavouriteDestination?
     @ScaledMetric(relativeTo: .largeTitle) private var turnDistanceSize: CGFloat = 43
     @ScaledMetric(relativeTo: .title) private var compactTurnDistanceSize: CGFloat = 29
-    @ScaledMetric(relativeTo: .title2) private var rideMetricSize: CGFloat = 28
-    @ScaledMetric(relativeTo: .title2) private var compactRideMetricSize: CGFloat = 23
+    @ScaledMetric(relativeTo: .title2) private var rideMetricSize: CGFloat = 35
+    @ScaledMetric(relativeTo: .title2) private var compactRideMetricSize: CGFloat = 28
 
     private let plannerPadding: CGFloat = 17
     private let planningMapControlSize: CGFloat = 39
@@ -357,11 +357,8 @@ struct ContentView: View {
         .sheet(isPresented: $showingWaypoints, onDismiss: {
             if waypoints != waypointsBeforeEditing { refreshAfterWaypointEdit() }
         }) {
-            WaypointPlanner(centre: previewStartCoordinate ?? searchCentre, waypoints: $waypoints) { pin in
-                clearRoute()
-                pinnedDestination = pin
-                destinationText = pin.name
-            }
+            WaypointPlanner(centre: previewStartCoordinate ?? searchCentre, waypoints: $waypoints,
+                            setDestination: planningMode == .destination ? setWaypointDestination : nil)
         }
         .sheet(isPresented: $showingRideOptions) {
             RideOptionsView(prefersOSM: $prefersOSMRouting, avoidHighways: $avoidHighways,
@@ -592,7 +589,7 @@ struct ContentView: View {
         RouteOverviewMap(polyline: route?.polyline, start: previewStartCoordinate,
                          destination: route?.isLoop == true ? nil : destination?.location.coordinate,
                          destinationName: destination?.name ?? "Destination",
-                         waypoints: planningMode == .loop ? [] : (route == nil ? waypoints : routeWaypointPlan),
+                         waypoints: planningMode == .loop || route == nil ? waypoints : routeWaypointPlan,
                          region: planningRegion, centreRequest: centreMapRequest,
                          fitRequest: previewFitRequest, onLongPress: handleMapLongPress)
             .overlay(alignment: .topTrailing) {
@@ -698,7 +695,7 @@ struct ContentView: View {
             if focusedAddress == nil {
                 activeRouteSettingsSummary
                 osmDownloadStatus
-                if planningMode == .destination, !waypoints.isEmpty {
+                if planningMode == .loop || !waypoints.isEmpty {
                     waypointCountButton.disabled(calculating)
                 }
             }
@@ -735,13 +732,13 @@ struct ContentView: View {
             HStack(spacing: 8) {
                 ForEach(LoopRidePlanner.presets, id: \.self) { distance in
                     Button("\(distance) km") {
-                        loopDistanceText = String(distance)
+                        updateLoopDistance(String(distance))
                     }
                     .buttonStyle(.bordered)
                     .controlSize(.small)
                     .accessibilityAddTraits(loopDistanceKilometres == Double(distance) ? .isSelected : [])
                 }
-                TextField("Custom km", text: $loopDistanceText)
+                TextField("Custom km", text: Binding(get: { loopDistanceText }, set: updateLoopDistance))
                     .keyboardType(.decimalPad)
                     .textFieldStyle(.roundedBorder)
                     .focused($loopDistanceFocused)
@@ -754,9 +751,12 @@ struct ContentView: View {
             }
         }
         .disabled(calculating)
-        .onChange(of: loopDistanceText) {
-            if route != nil { clearRoute() }
-        }
+    }
+
+    private func updateLoopDistance(_ value: String) {
+        guard value != loopDistanceText else { return }
+        loopDistanceText = value
+        if route != nil { clearRoute() }
     }
 
     private func plannerToolbarIcon(_ symbol: String, label: String) -> some View {
@@ -813,12 +813,14 @@ struct ContentView: View {
     }
 
     private var waypointCountButton: some View {
-        Button(action: editWaypoints) {
+        let label = waypoints.isEmpty ? "Add waypoint" :
+            (waypoints.count == 1 ? "1 waypoint" : "\(waypoints.count) waypoints")
+        return Button(action: editWaypoints) {
             previewActionLabel.hidden().accessibilityHidden(true)
                 .overlay {
                     HStack(spacing: 6) {
                         Image(systemName: "mappin")
-                        Text(waypoints.count == 1 ? "1 waypoint" : "\(waypoints.count) waypoints")
+                        Text(label)
                             .lineLimit(1)
                             .minimumScaleFactor(0.75)
                     }
@@ -826,7 +828,7 @@ struct ContentView: View {
                 }
         }
         .buttonStyle(PlanningPillStyle(foreground: .primary, background: .secondary.opacity(0.16)))
-        .accessibilityLabel(waypoints.count == 1 ? "1 waypoint" : "\(waypoints.count) waypoints")
+        .accessibilityLabel(label)
         .accessibilityHint("Open the waypoint list to search or reorder stops")
     }
 
@@ -1464,7 +1466,8 @@ struct ContentView: View {
                                     waypoints: routeWaypointPlan, legEnds: route.legEnds,
                                     usesOpenStreetMap: route.usesOpenStreetMap, profiles: route.profiles,
                                     surface: routeSurfaces[route.id] ?? route.surface, fixedTrack: route.fixedTrack,
-                                    isLoop: route.isLoop ? true : nil)
+                                    isLoop: route.isLoop ? true : nil,
+                                    loopRequiredWaypoints: route.isLoop ? waypoints : nil)
         do { try addSavedRoute(record) } catch { errorMessage = error.localizedDescription }
     }
 
@@ -1523,7 +1526,11 @@ struct ContentView: View {
         planningMode = record.isLoop == true ? .loop : .destination
         openedSavedRoute = true
         activeOfflineRide = useOffline ? record.id : nil
-        waypoints = record.isLoop == true ? [] : record.waypoints
+        waypoints = record.isLoop == true ? (record.loopRequiredWaypoints ?? []) : record.waypoints
+        if record.isLoop == true, record.distance.isFinite {
+            let range = LoopRidePlanner.distanceRange
+            loopDistanceText = String(Int(min(range.upperBound, max(range.lowerBound, (record.distance / 1000).rounded()))))
+        }
         routeWaypointPlan = record.waypoints
         pinnedDestination = record.destination
         destination = record.destination.mapItem
@@ -1540,7 +1547,7 @@ struct ContentView: View {
     }
 
     private func handleMapLongPress(_ press: RouteOverviewMap.WaypointPress) {
-        guard !navigating, planningMode == .destination else { return }
+        guard !navigating else { return }
         switch press {
         case .add(let coordinate):
             guard !calculating, CLLocationCoordinate2DIsValid(coordinate) else { return }
@@ -1563,8 +1570,15 @@ struct ContentView: View {
 
     private func editWaypoints() {
         focusedAddress = nil
+        loopDistanceFocused = false
         waypointsBeforeEditing = waypoints
         showingWaypoints = true
+    }
+
+    private func setWaypointDestination(_ pin: RideWaypoint) {
+        clearRoute()
+        pinnedDestination = pin
+        destinationText = pin.name
     }
 
     private func routeMinutes(_ route: BikeRoute) -> Int {
@@ -1714,7 +1728,7 @@ struct ContentView: View {
         let seconds = (route?.expectedTravelTime ?? 0) * fraction
         let compact = verticalSizeClass == .compact
 
-        return VStack(spacing: 4) {
+        return VStack(spacing: 8) {
             if rerouteTask != nil {
                 ProgressView("Recalculating route…")
                     .font(.subheadline)
@@ -1726,7 +1740,7 @@ struct ContentView: View {
 
             TimelineView(.periodic(from: .now, by: 30)) { context in
                 let arrival = context.date.addingTimeInterval(seconds).formatted(date: .omitted, time: .shortened)
-                VStack(spacing: 5) {
+                VStack(spacing: compact ? 5 : 10) {
                     HStack(spacing: 4) {
                         rideMetric(String(format: "%.1f", gps.speed), label: "km/h")
                         Divider()
@@ -1742,20 +1756,20 @@ struct ContentView: View {
                     if !compact {
                         Divider()
                         Text("Arrival \(arrival)")
-                            .font(.subheadline.weight(.medium))
+                            .font(.title3.weight(.semibold))
                             .monospacedDigit()
                     }
                 }
             }
         }
         .padding(.horizontal, 12)
-        .padding(.vertical, compact ? 5 : 8)
+        .padding(.vertical, compact ? 10 : 17)
         .frame(maxWidth: .infinity)
         .background(.regularMaterial)
     }
 
     private func rideMetric(_ value: String, label: String) -> some View {
-        VStack(spacing: 2) {
+        VStack(spacing: 4) {
             Text(value)
                 .font(.system(size: verticalSizeClass == .compact ? compactRideMetricSize : rideMetricSize,
                               weight: .heavy))
@@ -1763,7 +1777,7 @@ struct ContentView: View {
                 .lineLimit(1)
                 .minimumScaleFactor(0.65)
             Text(label)
-                .font(.caption)
+                .font(.subheadline.weight(.medium))
                 .lineLimit(1)
                 .minimumScaleFactor(0.75)
                 .foregroundStyle(.secondary)
@@ -1804,13 +1818,19 @@ struct ContentView: View {
 
     private func calculateLoop() async {
         guard !calculating, let kilometres = loopDistanceKilometres else { return }
+        let requestedWaypoints = waypoints
         calculating = true
         routeProgress = "Planning loops…"
         focusedAddress = nil
         loopDistanceFocused = false
         autocomplete.clear()
         clearRoute()
-        defer { calculating = false }
+        defer {
+            calculating = false
+            if requestedWaypoints != waypoints {
+                Task { await calculateLoop() }
+            }
+        }
 
         let start: CLLocationCoordinate2D
         do {
@@ -1819,7 +1839,7 @@ struct ContentView: View {
             errorMessage = "Starting point search failed: \(error.localizedDescription)"
             return
         }
-        let planner = LoopRidePlanner(start: start, target: kilometres * 1000)
+        let planner = LoopRidePlanner(start: start, target: kilometres * 1000, requiredWaypoints: requestedWaypoints)
         let target = RoutePoint(start).mapItem
         target.name = "Back to start"
         let speed = eBikeMode ? Double(eBikeCruisingSpeed) : nil
@@ -1839,7 +1859,8 @@ struct ContentView: View {
             for (index, bearing) in bearings.enumerated() {
                 try Task.checkCancellation()
                 routeProgress = "Checking loop \(index + 1) of \(bearings.count)…"
-                if let option = try? await loopCandidate(planner: planner, bearing: bearing, scale: 1,
+                let stops = planner.checkpoints(bearing: bearing)
+                if let option = try? await loopCandidate(planner: planner, stops: stops,
                                                          target: target, graph: graph, speed: speed) {
                     trials.append((bearing, option))
                 }
@@ -1850,15 +1871,28 @@ struct ContentView: View {
                 try Task.checkCancellation()
                 routeProgress = "Adjusting loop distance…"
                 let scale = planner.target / closest.candidate.route.distance
-                if let adjusted = try? await loopCandidate(planner: planner, bearing: closest.bearing, scale: scale,
+                let stops = planner.checkpoints(bearing: closest.bearing, scale: scale)
+                if let adjusted = try? await loopCandidate(planner: planner, stops: stops,
                                                            target: target, graph: graph, speed: speed) {
                     trials.append((closest.bearing, adjusted))
                 }
             }
             try Task.checkCancellation()
-            let options = planner.ranked(trials.map(\.candidate))
+            var candidates = trials.map(\.candidate)
+            if !requestedWaypoints.isEmpty, !candidates.contains(where: { planner.isNearTarget($0.route.distance) }) {
+                routeProgress = "Connecting your waypoints…"
+                if let direct = try? await loopCandidate(planner: planner, stops: requestedWaypoints,
+                                                         target: target, graph: graph, speed: speed) {
+                    candidates.append(direct)
+                }
+            }
+            try Task.checkCancellation()
+            guard requestedWaypoints == waypoints else { return }
+            let options = planner.ranked(candidates)
             guard !options.isEmpty else {
-                errorMessage = "No cycling loop found near that distance. Try a different start or target distance."
+                errorMessage = requestedWaypoints.isEmpty
+                    ? "No cycling loop found near that distance. Try a different start or target distance."
+                    : "No cycling loop could connect all your waypoints. Try moving a waypoint to a nearby road or path."
                 return
             }
             var ranked = await preferGentlerOptions(options)
@@ -1867,7 +1901,7 @@ struct ContentView: View {
             if var learned = await learnedPreview(basedOn: ranked[preferred], from: start, to: target,
                                                    via: checkpoints, localGraph: graph),
                learned.legEnds.count == checkpoints.count + 1,
-               (0.55...1.55).contains(learned.distance / planner.target) {
+               planner.isNearTarget(learned.distance) {
                 learned.isLoop = true
                 learned.loopCheckpoints = snappedCheckpoints(checkpoints, on: learned)
                 let candidate = LoopRidePlanner.Candidate(route: learned, start: start)
@@ -1880,6 +1914,7 @@ struct ContentView: View {
                 }
             }
             try Task.checkCancellation()
+            guard requestedWaypoints == waypoints else { return }
             previewStartCoordinate = start
             destination = target
             routeOptions = ranked
@@ -1892,9 +1927,8 @@ struct ContentView: View {
         }
     }
 
-    private func loopCandidate(planner: LoopRidePlanner, bearing: Double, scale: Double, target: MKMapItem,
+    private func loopCandidate(planner: LoopRidePlanner, stops: [RideWaypoint], target: MKMapItem,
                                graph: URL?, speed: Double?) async throws -> LoopRidePlanner.Candidate? {
-        let stops = planner.checkpoints(bearing: bearing, scale: scale)
         var route: BikeRoute
         if let graph {
             let points = [RoutePoint(planner.start)] + stops.map(\.point) + [RoutePoint(planner.start)]
@@ -1905,8 +1939,9 @@ struct ContentView: View {
                                                        usingOSM: false).first else { return nil }
             route = option
         }
-        guard route.legEnds.count == stops.count + 1,
-              (0.30...2.0).contains(route.distance / planner.target) else { return nil }
+        guard route.legEnds.count == stops.count + 1, route.distance.isFinite, route.distance > 0,
+              !planner.requiredWaypoints.isEmpty || (0.30...2.0).contains(route.distance / planner.target)
+        else { return nil }
         route.isLoop = true
         route.loopCheckpoints = snappedCheckpoints(stops, on: route)
         var candidate = LoopRidePlanner.Candidate(route: route, start: planner.start)

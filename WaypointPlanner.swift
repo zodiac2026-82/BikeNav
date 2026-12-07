@@ -5,7 +5,7 @@ struct WaypointPlanner: View {
     @Environment(\.dismiss) private var dismiss
     let centre: CLLocationCoordinate2D
     @Binding var waypoints: [RideWaypoint]
-    let setDestination: (RideWaypoint) -> Void
+    let setDestination: ((RideWaypoint) -> Void)?
     @State private var query = ""
     @State private var results: [MKMapItem] = []
     @State private var searching = false
@@ -48,9 +48,11 @@ struct WaypointPlanner: View {
                                 results = []
                                 query = ""
                             }
-                            Button("Set destination", systemImage: "flag") {
-                                setDestination(pin)
-                                dismiss()
+                            if let setDestination {
+                                Button("Set destination", systemImage: "flag") {
+                                    setDestination(pin)
+                                    dismiss()
+                                }
                             }
                         }
                         .buttonStyle(.bordered)

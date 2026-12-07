@@ -30,6 +30,20 @@ struct LoopRidePlannerTests {
         precondition(original.count == 2 && original != expanded)
         precondition(expanded.allSatisfy { planner.coverage.contains(MKMapPoint($0.point.coordinate)) })
 
+        let required = [
+            RideWaypoint(name: "First", point: point(0.08, 0.02)),
+            RideWaypoint(name: "Second", point: point(-0.08, -0.02))
+        ]
+        let constrained = LoopRidePlanner(start: start, target: 5_000, requiredWaypoints: required)
+        for bearing in LoopRidePlanner.bearings {
+            let stops = constrained.checkpoints(bearing: bearing, scale: 1.45)
+            precondition(stops.count == required.count + 2)
+            precondition(stops.filter { required.contains($0) } == required)
+            precondition(stops.allSatisfy { constrained.coverage.contains(MKMapPoint($0.point.coordinate)) })
+        }
+        precondition(!constrained.isNearTarget(round.distance))
+        precondition(constrained.ranked([loop]).first?.id == round.id)
+
         precondition(!LoopRidePlanner.canFinish(checkpointsRemaining: 0, fraction: 0.01, distanceToFinish: 2))
         precondition(!LoopRidePlanner.canFinish(checkpointsRemaining: 1, fraction: 0.99, distanceToFinish: 2))
         precondition(!LoopRidePlanner.canFinish(checkpointsRemaining: 0, fraction: 0.99, distanceToFinish: 45))
@@ -37,9 +51,16 @@ struct LoopRidePlannerTests {
 
         let saved = SavedRideRoute(name: "Evening loop", points: cycle, distance: round.distance,
                                   expectedTime: 1800, destination: RideWaypoint(name: "Start", point: origin),
-                                  waypoints: original, isLoop: true)
-        let restored = try JSONDecoder().decode(SavedRideRoute.self, from: JSONEncoder().encode(saved)).bikeRoute
-        precondition(restored.isLoop && restored.loopCheckpoints == original)
+                                  waypoints: original + required, isLoop: true, loopRequiredWaypoints: required)
+        let encoder = JSONEncoder()
+        let decoder = JSONDecoder()
+        let restored = try decoder.decode(SavedRideRoute.self, from: encoder.encode(saved))
+        precondition(restored.bikeRoute.isLoop && restored.bikeRoute.loopCheckpoints == original + required)
+        precondition(restored.loopRequiredWaypoints == required)
+        var earlier = saved
+        earlier.loopRequiredWaypoints = nil
+        let legacy = try decoder.decode(SavedRideRoute.self, from: encoder.encode(earlier))
+        precondition(legacy.bikeRoute.isLoop && legacy.loopRequiredWaypoints == nil)
         print("Loop ranking, duplicate filtering, checkpoint coverage, finish gating and saved round-trip passed")
     }
 

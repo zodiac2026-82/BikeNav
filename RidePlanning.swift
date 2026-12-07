@@ -77,6 +77,7 @@ struct SavedRideRoute: Codable, Identifiable, Sendable {
     var surface: RouteSurface?
     var fixedTrack = false
     var isLoop: Bool?
+    var loopRequiredWaypoints: [RideWaypoint]?
 
     private static var file: URL {
         URL.applicationSupportDirectory.appendingPathComponent("BikeNav-saved-routes.json")
