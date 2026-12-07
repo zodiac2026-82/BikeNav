@@ -6,6 +6,7 @@ struct RideOptionsView: View {
     @Binding var avoidHighways: Bool
     @Binding var profile: OSMRouteProfile
     @Binding var preferGentlerClimbs: Bool
+    @Binding var learnMyRoutes: Bool
     @Binding var eBike: Bool
     @Binding var cruisingSpeed: Int
     let osmReady: Bool
@@ -41,6 +42,11 @@ struct RideOptionsView: View {
                     Toggle("Prefer gentler climbs", isOn: $preferGentlerClimbs)
                 } footer: {
                     Text("Ranks the available routes by estimated sustained gradient and total ascent.")
+                }
+                Section {
+                    Toggle("Learn my routes", isOn: $learnMyRoutes)
+                } footer: {
+                    Text("After you take the same detour on four rides, BikeNav tries it in future route previews. Learned detours stay on this device.")
                 }
                 Section {
                     Toggle("E-bike", isOn: $eBike)

@@ -30,6 +30,11 @@ jobs:
           swiftc TurnCueProgress.swift Tests/TurnCueProgressTests.swift -o "$RUNNER_TEMP/turn-cue-test"
           "$RUNNER_TEMP/turn-cue-test"
 
+      - name: Check learned detours
+        run: |
+          swiftc RidePlanning.swift BikeRoute.swift LearnedRideRoutes.swift Tests/LearnedRideRoutesTests.swift -o "$RUNNER_TEMP/learned-detours-test"
+          "$RUNNER_TEMP/learned-detours-test"
+
       - name: Check Geofabrik region selection
         run: |
           swiftc GeofabrikExtract.swift Tests/GeofabrikExtractTests.swift -o "$RUNNER_TEMP/geofabrik-test"

@@ -21,19 +21,21 @@ struct BikeRoute {
     var traceShapes: [String] = []
     var surface: RouteSurface?
     var fixedTrack = false
+    var usesLearnedDetours = false
 
     var points: [RoutePoint] {
         UnsafeBufferPointer(start: polyline.points(), count: polyline.pointCount)
             .map { RoutePoint($0.coordinate) }
     }
 
-    init(apple route: MKRoute, intermediateWaypoint: String? = nil) {
+    init(apple route: MKRoute, intermediateWaypoint: String? = nil, endsAtShapingPoint: Bool = false) {
         name = route.name
         distance = route.distance
         expectedTravelTime = route.expectedTravelTime
         polyline = route.polyline
         var routeSteps = route.steps.enumerated().compactMap { index, step -> Step? in
             guard !step.instructions.isEmpty, step.polyline.pointCount > 0 else { return nil }
+            if endsAtShapingPoint, index == route.steps.count - 1, step.distance <= 25 { return nil }
             let instruction: String
             if let waypoint = intermediateWaypoint, index == route.steps.count - 1, step.distance <= 25 {
                 instruction = "Reach waypoint \(waypoint)"
@@ -85,7 +87,7 @@ struct RideProgress {
 
     private let segments: [Segment]
     private let length: Double
-    private var distanceCovered = 0.0
+    private(set) var distanceCovered = 0.0
 
     var fractionComplete: Double {
         length > 0 ? distanceCovered / length : 0

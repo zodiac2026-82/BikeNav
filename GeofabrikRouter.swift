@@ -64,6 +64,7 @@ actor GeofabrikRouter {
 
     func routes(locations: [RoutePoint], waypointNames: [String], around rectangle: MKMapRect,
                 profiles: [OSMRouteProfile], speed: Double?, trace: RoutingTrace,
+                throughStops: Set<Int> = [],
                 progress: (String) async -> Void) async throws -> [BikeRoute] {
         let window = Window(rectangle, buffer: 4000)
         let core = Window(rectangle, buffer: 0)
@@ -76,7 +77,7 @@ actor GeofabrikRouter {
         for profile in profiles {
             do {
                 let trip = try await calculate(locations: locations, using: graph, profile: profile,
-                                               speed: speed, trace: trace)
+                                               speed: speed, trace: trace, throughStops: throughStops)
                 let shape = trip.legs.map(\.shape)
                 if let index = shapes[shape] {
                     routes[index].profiles.append(profile)
@@ -267,11 +268,13 @@ actor GeofabrikRouter {
     }
 
     private func calculate(locations: [RoutePoint], using graph: URL, profile: OSMRouteProfile,
-                           speed: Double?, trace: RoutingTrace) async throws -> Response.Trip {
+                           speed: Double?, trace: RoutingTrace, throughStops: Set<Int> = []) async throws -> Response.Trip {
         var bicycle: [String: Any] = ["use_roads": profile.roadPreference]
         if let speed { bicycle["cycling_speed"] = speed }
         let request: [String: Any] = [
-            "locations": locations.map { ["lat": $0.lat, "lon": $0.lon, "type": "break"] as [String: Any] },
+            "locations": locations.enumerated().map { index, point in
+                ["lat": point.lat, "lon": point.lon, "type": throughStops.contains(index) ? "through" : "break"] as [String: Any]
+            },
             "costing": "bicycle",
             "units": "kilometers",
             "costing_options": ["bicycle": bicycle]

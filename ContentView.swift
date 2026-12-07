@@ -257,6 +257,9 @@ struct ContentView: View {
     @State private var waypointLegIndex = 0
     @AppStorage("preferredOSMProfile") private var preferredOSMProfile: OSMRouteProfile = .balanced
     @AppStorage("preferGentlerClimbs") private var preferGentlerClimbs = false
+    @AppStorage("learnMyRoutes") private var learnMyRoutes = false
+    @AppStorage("learnedDetoursV1") private var learnedDetoursData = Data()
+    @State private var routeLearning: RouteLearningRide?
     @AppStorage("eBikeMode") private var eBikeMode = false
     @AppStorage("eBikeCruisingSpeed") private var eBikeCruisingSpeed = 23
     @AppStorage("favouriteDestinations") private var favouritesData = Data()
@@ -350,6 +353,7 @@ struct ContentView: View {
         .sheet(isPresented: $showingRideOptions) {
             RideOptionsView(prefersOSM: $prefersOSMRouting, avoidHighways: $avoidHighways,
                             profile: $preferredOSMProfile, preferGentlerClimbs: $preferGentlerClimbs,
+                            learnMyRoutes: $learnMyRoutes,
                             eBike: $eBikeMode, cruisingSpeed: $eBikeCruisingSpeed, osmReady: osmPreparation.isReady)
         }
         .onChange(of: showingRideOptions) { wasShowing, isShowing in
@@ -1133,6 +1137,11 @@ struct ContentView: View {
             }
 
             routeEstimate(route)
+            if route.usesLearnedDetours {
+                Label("Uses learned detours", systemImage: "point.topleft.down.to.point.bottomright.curvepath")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
             if activeOfflineRide != nil {
                 Label("Available offline", systemImage: "checkmark.circle")
                     .font(.caption)
@@ -1267,7 +1276,7 @@ struct ContentView: View {
                                   thumbnailBounds: MKMapRect, snapshot: MKMapSnapshotter.Snapshot?) -> some View {
         HStack(spacing: 12) {
             VStack(alignment: .leading, spacing: 5) {
-                Text(option.profiles.isEmpty
+                Text(option.usesLearnedDetours ? "Learned route" : option.profiles.isEmpty
                      ? (index == 0 ? "Primary route" : "Alternative \(index)")
                      : option.profiles.map(\.rawValue).joined(separator: " / "))
                     .font(.headline)
@@ -1713,11 +1722,14 @@ struct ContentView: View {
                 return
             }
             let ranked = await preferGentlerOptions(options)
+            let baseline = ranked[preferredRouteIndex(in: ranked)]
+            let learned = await learnedPreview(basedOn: baseline, from: startCoordinate, to: target,
+                                               via: requestedWaypoints)
             guard requestedWaypoints == waypoints else { return }
             previewStartCoordinate = startCoordinate
             routeWaypointPlan = requestedWaypoints
-            routeOptions = ranked
-            selectedRouteIndex = preferredRouteIndex(in: routeOptions)
+            routeOptions = learned.map { [$0] + ranked } ?? ranked
+            selectedRouteIndex = learned == nil ? preferredRouteIndex(in: ranked) : 0
             selectRoute(routeOptions[selectedRouteIndex])
 
         } catch {
@@ -1727,10 +1739,30 @@ struct ContentView: View {
         }
     }
 
+    private func learnedPreview(basedOn baseline: BikeRoute, from origin: CLLocationCoordinate2D,
+                                to target: MKMapItem, via waypoints: [RideWaypoint]) async -> BikeRoute? {
+        guard learnMyRoutes,
+              let detours = try? JSONDecoder().decode([LearnedDetour].self, from: learnedDetoursData),
+              let plan = LearnedRoutePlan(learned: detours, route: baseline, waypoints: waypoints)
+        else { return nil }
+
+        routeProgress = "Applying learned detours…"
+        guard let options = try? await cyclingRoutes(
+            from: origin, to: target, via: plan.stops, usingOSM: baseline.usesOpenStreetMap,
+            selectedProfile: baseline.profiles.first, shapingIDs: plan.shapingIDs,
+            knownCoverage: baseline.polyline.boundingMapRect
+        ), var route = options.first,
+           (!avoidHighways || route.usesOpenStreetMap || route.hasHighways != true),
+           plan.detours.allSatisfy({ $0.follows(route) }) else { return nil }
+
+        route.usesLearnedDetours = true
+        return route
+    }
 
     private func cyclingRoutes(
         from coordinate: CLLocationCoordinate2D, to target: MKMapItem, via waypoints: [RideWaypoint],
-        usingOSM: Bool, showingProgress: Bool = false, selectedProfile: OSMRouteProfile? = nil
+        usingOSM: Bool, showingProgress: Bool = false, selectedProfile: OSMRouteProfile? = nil,
+        shapingIDs: Set<UUID> = [], knownCoverage: MKMapRect? = nil
     ) async throws -> [BikeRoute] {
         let stops = waypoints.map(\.mapItem) + [target]
         let origin = RoutePoint(coordinate)
@@ -1741,7 +1773,7 @@ struct ContentView: View {
             do {
                 if showingProgress { routeProgress = "Finding the download area…" }
                 trace.mark("apple.corridor.start")
-                var area = MKMapRect.null
+                var area = knownCoverage ?? .null
                 let locations = [origin] + stops.map { RoutePoint($0.location.coordinate) }
                 for location in locations {
                     let point = MKMapPoint(location.coordinate)
@@ -1750,7 +1782,7 @@ struct ContentView: View {
                 // Use Apple’s path for each leg when available, with all endpoints included.
                 var appleSource = origin.mapItem
                 var foundAppleLeg = false
-                for stop in stops {
+                for stop in knownCoverage == nil ? stops : [] {
                     try Task.checkCancellation()
                     if let response = try? await appleDirections(from: appleSource, to: stop, alternatives: false,
                                                                   honourHighwayPreference: false),
@@ -1764,8 +1796,13 @@ struct ContentView: View {
                 try Task.checkCancellation()
                 let profiles = selectedProfile.map { [$0] }
                     ?? ([preferredOSMProfile] + OSMRouteProfile.allCases.filter { $0 != preferredOSMProfile })
-                let options = try await osmRouter.routes(locations: locations, waypointNames: waypoints.map(\.name),
-                                                        around: area, profiles: profiles, speed: speed, trace: trace) { message in
+                let throughStops: Set<Int> = Set(waypoints.enumerated().compactMap { index, waypoint in
+                    shapingIDs.contains(waypoint.id) ? index + 1 : nil
+                })
+                let waypointNames = waypoints.filter { !shapingIDs.contains($0.id) }.map(\.name)
+                let options = try await osmRouter.routes(locations: locations, waypointNames: waypointNames,
+                                                        around: area, profiles: profiles, speed: speed, trace: trace,
+                                                        throughStops: throughStops) { message in
                     if showingProgress {
                         await MainActor.run { routeProgress = message }
                     }
@@ -1795,15 +1832,21 @@ struct ContentView: View {
         for (index, stop) in stops.enumerated() {
             let reply = try await appleDirections(from: source, to: stop, alternatives: false)
             guard let first = reply.routes.first else { return [] }
-            let waypoint = waypoints.indices.contains(index) ? waypoints[index].name : nil
-            parts.append(BikeRoute(apple: first, intermediateWaypoint: waypoint))
+            let waypoint = waypoints.indices.contains(index) ? waypoints[index] : nil
+            let shaping = waypoint.map { shapingIDs.contains($0.id) } ?? false
+            parts.append(BikeRoute(apple: first, intermediateWaypoint: shaping ? nil : waypoint?.name,
+                                   endsAtShapingPoint: shaping))
             source = stop
         }
         let distance = parts.map(\.distance).reduce(0, +)
         let time = speed.map { distance / ($0 / 3.6) } ?? parts.map(\.expectedTravelTime).reduce(0, +)
+        let legEnds: [RoutePoint] = parts.enumerated().compactMap { index, part in
+            if waypoints.indices.contains(index), shapingIDs.contains(waypoints[index].id) { return nil }
+            return part.points.last
+        }
         let route = BikeRoute(distance: distance, expectedTravelTime: time,
                               points: parts.flatMap(\.points), steps: parts.flatMap(\.steps),
-                              usesOpenStreetMap: false, legEnds: parts.compactMap { $0.points.last },
+                              usesOpenStreetMap: false, legEnds: legEnds,
                               hasHighways: parts.contains { $0.hasHighways == true },
                               advisoryNotices: parts.flatMap(\.advisoryNotices))
         return [route]
@@ -1869,6 +1912,7 @@ struct ContentView: View {
         currentStep = 0
         arrived = false
         rideProgress = RideProgress(polyline: route.polyline)
+        routeLearning = learnMyRoutes && !route.fixedTrack ? RouteLearningRide(route: route) : nil
         remainingWaypoints = routeWaypointPlan
         waypointLegIndex = 0
         offRoute = OffRouteDetector()
@@ -1889,6 +1933,7 @@ struct ContentView: View {
 
         guard navigating else { return }
 
+        routeLearning?.observe(location)
         let distanceFromRoute = rideProgress?.update(with: MKMapPoint(location.coordinate))
         visitWaypointIfNeeded(from: location, distanceFromRoute: distanceFromRoute)
 
@@ -2100,6 +2145,12 @@ struct ContentView: View {
 
     private func stopNavigation() {
 
+        if let observations = routeLearning?.observations, !observations.isEmpty {
+            var saved = (try? JSONDecoder().decode([LearnedDetour].self, from: learnedDetoursData)) ?? []
+            LearnedDetour.record(observations, in: &saved)
+            if let data = try? JSONEncoder().encode(saved) { learnedDetoursData = data }
+        }
+        routeLearning = nil
         cancelReroute()
         guidance.finish(arrived: arrived)
         navigating = false
@@ -2132,6 +2183,7 @@ struct ContentView: View {
         navigating = false
         arrived = false
         route = nil
+        routeLearning = nil
         openedSavedRoute = false
         activeOfflineRide = nil
         routeWaypointPlan = []
