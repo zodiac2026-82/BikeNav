@@ -80,14 +80,21 @@ struct RideHistoryView: View {
                         .navigationTitle("Ride details")
                         .navigationBarTitleDisplayMode(.inline)
                     } label: {
-                        VStack(alignment: .leading, spacing: 4) {
-                            Text(ride.name).font(.headline)
-                            Text(ride.start.formatted(date: .abbreviated, time: .shortened))
-                                .font(.subheadline)
-                            Text("\(rideDistance(ride.distance)) · \(rideTime(ride.elapsedTime))")
-                                .font(.subheadline)
+                        HStack(spacing: 12) {
+                            VStack(alignment: .leading, spacing: 4) {
+                                Text(ride.name).font(.headline)
+                                Text(ride.start.formatted(date: .abbreviated, time: .shortened))
+                                    .font(.subheadline)
+                                Text("\(rideDistance(ride.distance)) · \(rideTime(ride.elapsedTime))")
+                                    .font(.subheadline)
+                            }
+                            .foregroundStyle(.primary)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+
+                            if !ride.segments.isEmpty {
+                                RideTrackPreview(ride: ride, displaySize: RouteThumbnail.size)
+                            }
                         }
-                        .foregroundStyle(.primary)
                         .padding(.vertical, 4)
                     }
                     .swipeActions(allowsFullSwipe: false) {
@@ -169,12 +176,13 @@ private struct RideSummaryContent: View {
 }
 
 private struct RideTrackPreview: View {
-    private static let size = CGSize(width: 288, height: 148)
     let segments: [MKPolyline]
     let bounds: MKMapRect
+    let displaySize: CGSize
     @State private var snapshot: MKMapSnapshotter.Snapshot?
 
-    init(ride: RideRecord) {
+    init(ride: RideRecord, displaySize: CGSize = CGSize(width: 288, height: 148)) {
+        self.displaySize = displaySize
         let segments = ride.segments.map { segment in
             let coordinates = segment.map(\.coordinate)
             return MKPolyline(coordinates: coordinates, count: coordinates.count)
@@ -190,12 +198,13 @@ private struct RideTrackPreview: View {
                 .foregroundStyle(.secondary)
                 .padding()
         } else {
-            RouteThumbnail(segments: segments, bounds: bounds, snapshot: snapshot, displaySize: Self.size)
+            RouteThumbnail(segments: segments, bounds: bounds, snapshot: snapshot, displaySize: displaySize)
                 .accessibilityHidden(false)
                 .accessibilityElement()
                 .accessibilityLabel("Map of the route ridden")
                 .task {
-                    snapshot = try? await RouteThumbnail.makeSnapshot(bounds: bounds, size: Self.size)
+                    guard snapshot == nil else { return }
+                    snapshot = try? await RouteThumbnail.makeSnapshot(bounds: bounds, size: displaySize)
                 }
         }
     }

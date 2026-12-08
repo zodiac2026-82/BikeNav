@@ -668,45 +668,14 @@ struct ContentView: View {
 
                 Spacer()
 
-                Button {
-                    focusedAddress = nil
-                    showingFavourites = true
-                } label: {
-                    plannerToolbarIcon("star.fill", label: "Favourites")
-                }
-                .buttonStyle(.plain)
-                .disabled(calculating)
+                plannerShortcuts
 
-                Button {
-                    focusedAddress = nil
-                    showingSavedRoutes = true
-                } label: {
-                    plannerToolbarIcon("bookmark", label: "Saved routes")
-                }
-                .buttonStyle(.plain)
-                .disabled(calculating)
-
+                // Keep Settings last. Add new shortcuts to plannerShortcuts.
                 Button {
                     focusedAddress = nil
                     showingRideOptions = true
                 } label: {
                     plannerToolbarIcon("gearshape.fill", label: "Ride preferences")
-                }
-                .buttonStyle(.plain)
-                .disabled(calculating)
-
-                Button {
-                    focusedAddress = nil
-                    loopDistanceFocused = false
-                    do {
-                        rideHistory = try rideHistoryStore.load()
-                        rideHistoryError = nil
-                    } catch {
-                        rideHistoryError = "BikeNav couldn’t load your ride history."
-                    }
-                    showingRideHistory = true
-                } label: {
-                    plannerToolbarIcon("clock.arrow.circlepath", label: "Ride history")
                 }
                 .buttonStyle(.plain)
                 .disabled(calculating)
@@ -745,6 +714,43 @@ struct ContentView: View {
         .padding(.horizontal, plannerPadding)
         .padding(.vertical, 6)
         .background(.regularMaterial)
+    }
+
+    @ViewBuilder
+    private var plannerShortcuts: some View {
+        Button {
+            focusedAddress = nil
+            showingFavourites = true
+        } label: {
+            plannerToolbarIcon("star.fill", label: "Favourites")
+        }
+        .buttonStyle(.plain)
+        .disabled(calculating)
+
+        Button {
+            focusedAddress = nil
+            showingSavedRoutes = true
+        } label: {
+            plannerToolbarIcon("bookmark", label: "Saved routes")
+        }
+        .buttonStyle(.plain)
+        .disabled(calculating)
+
+        Button {
+            focusedAddress = nil
+            loopDistanceFocused = false
+            do {
+                rideHistory = try rideHistoryStore.load()
+                rideHistoryError = nil
+            } catch {
+                rideHistoryError = "BikeNav couldn’t load your ride history."
+            }
+            showingRideHistory = true
+        } label: {
+            plannerToolbarIcon("clock.arrow.circlepath", label: "Ride history")
+        }
+        .buttonStyle(.plain)
+        .disabled(calculating)
     }
 
     private func selectPlanningMode(_ mode: PlanningMode) {
