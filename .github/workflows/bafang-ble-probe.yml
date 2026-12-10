@@ -1,0 +1,39 @@
+name: Build Bafang BLE Probe IPA
+
+on:
+  push:
+    branches: [bafang-ble-probe]
+    paths:
+      - BafangBLEProbe/**
+      - .github/workflows/bafang-ble-probe.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: macos-26-intel
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install XcodeGen
+        run: brew install xcodegen
+      - name: Build for iPhone and iPad
+        working-directory: BafangBLEProbe
+        run: |
+          xcodegen generate
+          xcodebuild -project BafangBLEProbe.xcodeproj -scheme BafangBLEProbe \
+            -configuration Release -sdk iphoneos -destination 'generic/platform=iOS' \
+            -derivedDataPath "$RUNNER_TEMP/BafangProbeBuild" CODE_SIGNING_ALLOWED=NO build
+      - name: Package IPA for sideloading
+        run: |
+          mkdir -p "$RUNNER_TEMP/Payload"
+          cp -R "$RUNNER_TEMP/BafangProbeBuild/Build/Products/Release-iphoneos/BafangBLEProbe.app" "$RUNNER_TEMP/Payload/"
+          ditto -c -k --keepParent "$RUNNER_TEMP/Payload" "$RUNNER_TEMP/BafangBLEProbe.ipa"
+          unzip -t "$RUNNER_TEMP/BafangBLEProbe.ipa"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Bafang-BLE-Probe-unsigned
+          path: ${{ runner.temp }}/BafangBLEProbe.ipa
+          if-no-files-found: error
