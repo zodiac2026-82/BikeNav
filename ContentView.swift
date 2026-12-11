@@ -201,8 +201,10 @@ struct ContentView: View {
 
     @StateObject private var gps = LocationManager()
     @StateObject private var autocomplete = AddressAutocomplete()
-    private enum AddressField: Hashable {
+    private enum AddressField: Hashable, Identifiable {
         case start, destination
+
+        var id: Self { self }
 
         var prompt: String {
             switch self {
@@ -235,7 +237,7 @@ struct ContentView: View {
     @State private var planningMode = PlanningMode.destination
     @State private var loopDistanceText = "25"
     @State private var customStart: MKMapItem?
-    @State private var showingFavourites = false
+    @State private var favouriteField: AddressField?
     @State private var showingRideHistory = false
     @State private var completedRide: RideRecord?
     @State private var rideRecording: RideRecording?
@@ -550,8 +552,8 @@ struct ContentView: View {
         .onChange(of: useOSMRouting) {
             if !showingRideOptions { refreshPreview() }
         }
-        .sheet(isPresented: $showingFavourites) {
-            favouritesSheet
+        .sheet(item: $favouriteField) { field in
+            favouritesSheet(for: field)
         }
         .onChange(of: focusedAddress) { _, field in
             autocomplete.clear()
@@ -717,8 +719,9 @@ struct ContentView: View {
     @ViewBuilder
     private var plannerShortcuts: some View {
         Button {
+            favouriteField = focusedAddress ?? .destination
             focusedAddress = nil
-            showingFavourites = true
+            loopDistanceFocused = false
         } label: {
             plannerToolbarIcon("star.fill", label: "Favourites")
         }
@@ -1113,7 +1116,7 @@ struct ContentView: View {
 
     // MARK: - Favourites
 
-    private var favouritesSheet: some View {
+    private func favouritesSheet(for field: AddressField) -> some View {
         NavigationStack {
             List {
                 if favourites.isEmpty {
@@ -1136,13 +1139,13 @@ struct ContentView: View {
                             .onEnded { gesture in
                                 switch gesture {
                                 case .first: favouriteToRename = favourite
-                                case .second: openFavourite(favourite)
+                                case .second: openFavourite(favourite, for: field)
                                 }
                             }
                     )
                     .accessibilityElement(children: .combine)
                     .accessibilityAddTraits(.isButton)
-                    .accessibilityAction { openFavourite(favourite) }
+                    .accessibilityAction { openFavourite(favourite, for: field) }
                     .accessibilityAction(named: Text("Rename favourite")) { favouriteToRename = favourite }
                 }
                 .onDelete { offsets in
@@ -1154,22 +1157,31 @@ struct ContentView: View {
             .sheet(item: $favouriteToRename) { favourite in
                 FavouriteNameEditor(favourite: favourite, isNew: false, onSave: saveFavourite)
             }
-            .navigationTitle("Favourites")
+            .navigationTitle(field == .start ? "Choose starting point" : "Favourites")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .confirmationAction) {
-                    Button("Done") { showingFavourites = false }
+                    Button("Done") { favouriteField = nil }
                 }
             }
         }
     }
 
-    private func openFavourite(_ favourite: FavouriteDestination) {
-        showingFavourites = false
-        selectPlanningMode(.destination)
-        pinnedDestination = nil
-        destinationText = favourite.address
-        Task { await calculateRoute(resolvedDestination: favourite.mapItem) }
+    private func openFavourite(_ favourite: FavouriteDestination, for field: AddressField) {
+        favouriteField = nil
+        let item = favourite.mapItem
+        switch field {
+        case .start:
+            clearRoute()
+            startText = favourite.address
+            customStart = item
+        case .destination:
+            selectPlanningMode(.destination)
+            pinnedDestination = RideWaypoint(id: favourite.id, name: favourite.name,
+                                             point: RoutePoint(item.location.coordinate))
+            destinationText = favourite.address
+            Task { await calculateRoute() }
+        }
     }
 
     private func favouriteAddress(for item: MKMapItem) -> String {
