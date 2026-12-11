@@ -698,9 +698,7 @@ struct ContentView: View {
             if focusedAddress == nil {
                 activeRouteSettingsSummary
                 osmDownloadStatus
-                if planningMode == .loop || !waypoints.isEmpty {
-                    waypointCountButton.disabled(calculating)
-                }
+                waypointCountButton.disabled(calculating)
             }
 
             routePlanningActions
