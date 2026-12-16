@@ -1465,6 +1465,9 @@ struct ContentView: View {
                     Text(surfaceSummary(surface))
                         .font(.caption)
                         .foregroundStyle(.secondary)
+                    Text(routeQualitySummary(option, surface: surface))
+                        .font(.caption.weight(.medium))
+                        .foregroundStyle(.secondary)
                 }
 
                 if !strengths.isEmpty {
@@ -1531,6 +1534,20 @@ struct ContentView: View {
             (surface.cyclePaths, "cycle paths"), (surface.roadsWithBikeLanes, "bike lanes"),
             (surface.paved, "paved"), (surface.unpaved, "unpaved"), (surface.unknown, "unknown surface")
         ].filter { $0.0 >= 1 }.map { "\(formatDistance($0.0)) \($0.1)" }.joined(separator: " · ")
+    }
+
+    private func routeQualitySummary(_ route: BikeRoute, surface: RouteSurface) -> String {
+        var parts: [String] = []
+        if surface.cyclePaths >= 1000 { parts.append("strong cycleway coverage") }
+        else if surface.roadsWithBikeLanes >= 1000 { parts.append("bike-lane coverage") }
+        if surface.unpaved >= 500 { parts.append("some unpaved sections") }
+        if route.hasHighways == true { parts.append("major-road exposure") }
+        else if route.hasHighways == false { parts.append("no highways reported") }
+        if route.usesOpenStreetMap {
+            if route.profiles.contains(.quieter) { parts.append("lower-stress profile") }
+            if route.profiles.contains(.direct) { parts.append("more direct profile") }
+        }
+        return parts.isEmpty ? "Route quality details are limited by available map data." : parts.joined(separator: " · ")
     }
 
     private func saveCurrentRoute() {
@@ -1814,6 +1831,14 @@ struct ContentView: View {
                 Text(rerouteMessage)
                     .font(.subheadline)
                     .foregroundStyle(.secondary)
+            }
+
+            if let activeRoute = route, let terrain = routeTerrain[activeRoute.id], terrain.steepest >= 6 {
+                Label("Steep climb ahead · (terrain.steepest.formatted(.number.precision(.fractionLength(1))))%", systemImage: "mountain.2")
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(.orange)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.horizontal, 12)
             }
 
             TimelineView(.periodic(from: .now, by: 30)) { context in
