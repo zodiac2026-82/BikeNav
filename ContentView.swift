@@ -1833,8 +1833,8 @@ struct ContentView: View {
                     .foregroundStyle(.secondary)
             }
 
-            if let activeRoute = route, let terrain = routeTerrain[activeRoute.id], terrain.steepest >= 6 {
-                Label("Steep climb ahead · (terrain.steepest.formatted(.number.precision(.fractionLength(1))))%", systemImage: "mountain.2")
+            if let activeRoute = route, let terrain = routeTerrain[activeRoute.id], let steepest = terrain.steepest, steepest >= 6 {
+                Label("Steep climb ahead · \(steepest.formatted(.number.precision(.fractionLength(1))))%", systemImage: "mountain.2")
                     .font(.subheadline.weight(.semibold))
                     .foregroundStyle(.orange)
                     .frame(maxWidth: .infinity, alignment: .leading)
