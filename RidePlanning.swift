@@ -47,6 +47,21 @@ enum OSMRouteProfile: String, CaseIterable, Codable, Identifiable, Sendable {
     }
 }
 
+enum ValhallaBicycleType: String, CaseIterable, Codable, Identifiable, Sendable {
+    case hybrid = "Hybrid"
+    case road = "Road"
+    case cross = "Cross"
+    case mountain = "Mountain"
+    var id: Self { self }
+}
+
+enum ValhallaRouteStyle: String, CaseIterable, Codable, Identifiable, Sendable {
+    case bikeFriendly = "Bike-friendly"
+    case fastest = "Fastest"
+    case shortest = "Shortest"
+    var id: Self { self }
+}
+
 struct RouteSurface: Codable, Sendable {
     var cyclePaths = 0.0
     var roadsWithBikeLanes = 0.0
