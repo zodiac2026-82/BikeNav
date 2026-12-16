@@ -9,6 +9,13 @@ struct RideOptionsView: View {
     @Binding var learnMyRoutes: Bool
     @Binding var eBike: Bool
     @Binding var cruisingSpeed: Int
+    @Binding var bicycleType: ValhallaBicycleType
+    @Binding var routeStyle: ValhallaRouteStyle
+    @Binding var avoidBadSurfaces: Bool
+    @Binding var useTracks: Bool
+    @Binding var useLivingStreets: Bool
+    @Binding var avoidFerries: Bool
+    @Binding var preferBikeInfrastructure: Bool
     let osmReady: Bool
 
     private var useOSM: Bool { prefersOSM && osmReady }
@@ -28,6 +35,21 @@ struct RideOptionsView: View {
                     }
                 }
                 if useOSM {
+                    Section("Valhalla bicycle preferences") {
+                        Picker("Bike type", selection: $bicycleType) {
+                            ForEach(ValhallaBicycleType.allCases) { value in Text(value.rawValue).tag(value) }
+                        }
+                        Picker("Route style", selection: $routeStyle) {
+                            ForEach(ValhallaRouteStyle.allCases) { value in Text(value.rawValue).tag(value) }
+                        }
+                        Toggle("Avoid rough surfaces", isOn: $avoidBadSurfaces)
+                        Toggle("Prefer cycleways and bike lanes", isOn: $preferBikeInfrastructure)
+                        Toggle("Allow cycle tracks", isOn: $useTracks)
+                        Toggle("Use living streets", isOn: $useLivingStreets)
+                        Toggle("Avoid ferries", isOn: $avoidFerries)
+                    } footer: {
+                        Text("These preferences affect OSM routes. Valhalla uses weighted preferences, so a setting may be relaxed when no practical alternative exists.")
+                    }
                     Section {
                         Picker("Preferred route", selection: $profile) {
                             ForEach(OSMRouteProfile.allCases) { value in
