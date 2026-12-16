@@ -272,6 +272,23 @@ struct ContentView: View {
     @State private var remainingWaypoints: [RideWaypoint] = []
     @State private var waypointLegIndex = 0
     @AppStorage("preferredOSMProfile") private var preferredOSMProfile: OSMRouteProfile = .balanced
+    @AppStorage("osmBicycleType") private var osmBicycleTypeRaw = ValhallaBicycleType.hybrid.rawValue
+    @AppStorage("osmRouteStyle") private var osmRouteStyleRaw = ValhallaRouteStyle.bikeFriendly.rawValue
+    @AppStorage("osmAvoidBadSurfaces") private var osmAvoidBadSurfaces = false
+    @AppStorage("osmUseTracks") private var osmUseTracks = false
+    @AppStorage("osmUseLivingStreets") private var osmUseLivingStreets = false
+    @AppStorage("osmAvoidFerries") private var osmAvoidFerries = false
+    @AppStorage("osmPreferBikeInfrastructure") private var osmPreferBikeInfrastructure = false
+
+    private var osmBicycleType: ValhallaBicycleType {
+        get { ValhallaBicycleType(rawValue: osmBicycleTypeRaw) ?? .hybrid }
+        set { osmBicycleTypeRaw = newValue.rawValue }
+    }
+    private var osmRouteStyle: ValhallaRouteStyle {
+        get { ValhallaRouteStyle(rawValue: osmRouteStyleRaw) ?? .bikeFriendly }
+        set { osmRouteStyleRaw = newValue.rawValue }
+    }
+
     @AppStorage("preferGentlerClimbs") private var preferGentlerClimbs = false
     @AppStorage("learnMyRoutes") private var learnMyRoutes = false
     @AppStorage("learnedDetoursV1") private var learnedDetoursData = Data()
@@ -384,7 +401,13 @@ struct ContentView: View {
             RideOptionsView(prefersOSM: $prefersOSMRouting, avoidHighways: $avoidHighways,
                             profile: $preferredOSMProfile, preferGentlerClimbs: $preferGentlerClimbs,
                             learnMyRoutes: $learnMyRoutes,
-                            eBike: $eBikeMode, cruisingSpeed: $eBikeCruisingSpeed, osmReady: osmPreparation.isReady)
+                            eBike: $eBikeMode, cruisingSpeed: $eBikeCruisingSpeed,
+                            bicycleType: Binding(get: { osmBicycleType }, set: { osmBicycleType = $0 }),
+                            routeStyle: Binding(get: { osmRouteStyle }, set: { osmRouteStyle = $0 }),
+                            avoidBadSurfaces: $osmAvoidBadSurfaces, useTracks: $osmUseTracks,
+                            useLivingStreets: $osmUseLivingStreets, avoidFerries: $osmAvoidFerries,
+                            preferBikeInfrastructure: $osmPreferBikeInfrastructure,
+                            osmReady: osmPreparation.isReady)
         }
         .onChange(of: showingRideOptions) { wasShowing, isShowing in
             if wasShowing && !isShowing { refreshPreview() }
@@ -828,6 +851,11 @@ struct ContentView: View {
         var settings: [String] = []
         if useOSMRouting {
             settings.append("OSM routing · \(preferredOSMProfile.rawValue)")
+            if osmBicycleType != .hybrid { settings.append("\(osmBicycleType.rawValue) bike") }
+            if osmRouteStyle != .bikeFriendly { settings.append("\(osmRouteStyle.rawValue)") }
+            if osmAvoidBadSurfaces { settings.append("Avoid rough surfaces") }
+            if osmPreferBikeInfrastructure { settings.append("Prefer cycleways") }
+            if osmAvoidFerries { settings.append("Avoid ferries") }
         } else if avoidHighways {
             settings.append("Avoid highways")
         }
