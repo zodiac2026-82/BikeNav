@@ -35,7 +35,8 @@ struct RideOptionsView: View {
                     }
                 }
                 if useOSM {
-                    Section("Valhalla bicycle preferences") {
+                    Section {
+
                         Picker("Bike type", selection: $bicycleType) {
                             ForEach(ValhallaBicycleType.allCases) { value in Text(value.rawValue).tag(value) }
                         }
@@ -47,6 +48,8 @@ struct RideOptionsView: View {
                         Toggle("Allow cycle tracks", isOn: $useTracks)
                         Toggle("Use living streets", isOn: $useLivingStreets)
                         Toggle("Avoid ferries", isOn: $avoidFerries)
+                    } header: {
+                        Text("Valhalla bicycle preferences")
                     } footer: {
                         Text("These preferences affect OSM routes. Valhalla uses weighted preferences, so a setting may be relaxed when no practical alternative exists.")
                     }
