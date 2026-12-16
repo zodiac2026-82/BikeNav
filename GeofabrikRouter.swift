@@ -275,8 +275,19 @@ actor GeofabrikRouter {
 
     private func calculate(locations: [RoutePoint], using graph: URL, profile: OSMRouteProfile,
                            speed: Double?, trace: RoutingTrace, throughStops: Set<Int> = []) async throws -> Response.Trip {
-        var bicycle: [String: Any] = ["use_roads": profile.roadPreference]
+        let defaults = UserDefaults.standard
+        let routeStyle = defaults.string(forKey: "osmRouteStyle") ?? "Bike-friendly"
+        let styleRoadPreference: Double = routeStyle == "Fastest" ? 0.85 : (routeStyle == "Shortest" ? 0.35 : profile.roadPreference)
+        var bicycle: [String: Any] = ["use_roads": styleRoadPreference]
         if let speed { bicycle["cycling_speed"] = speed }
+        bicycle["bicycle_type"] = (defaults.string(forKey: "osmBicycleType") ?? "Hybrid").lowercased()
+        bicycle["use_hills"] = defaults.bool(forKey: "preferGentlerClimbs") ? 0.1 : 0.5
+        bicycle["avoid_bad_surfaces"] = defaults.bool(forKey: "osmAvoidBadSurfaces") ? 1.0 : 0.0
+        bicycle["use_tracks"] = defaults.bool(forKey: "osmUseTracks") ? 1.0 : 0.0
+        bicycle["use_living_streets"] = defaults.bool(forKey: "osmUseLivingStreets") ? 1.0 : 0.0
+        bicycle["use_ferry"] = defaults.bool(forKey: "osmAvoidFerries") ? 0.0 : 1.0
+        bicycle["use_primary"] = defaults.bool(forKey: "osmPreferBikeInfrastructure") ? 0.15 : 0.5
+        bicycle["use_secondary"] = defaults.bool(forKey: "osmPreferBikeInfrastructure") ? 0.25 : 0.5
         let request: [String: Any] = [
             "locations": locations.enumerated().map { index, point in
                 ["lat": point.lat, "lon": point.lon, "type": throughStops.contains(index) ? "through" : "break"] as [String: Any]
