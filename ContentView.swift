@@ -1728,22 +1728,16 @@ struct ContentView: View {
         }
 
         return VStack(alignment: .leading, spacing: compact ? 4 : 8) {
-            if compact {
-                HStack(spacing: 12) {
-                    maneuverIcon(symbol, compact: true)
+            let layout = dynamicTypeSize.isAccessibilitySize
+                ? AnyLayout(VStackLayout(alignment: .leading, spacing: 6))
+                : AnyLayout(HStackLayout(alignment: .center, spacing: compact ? 12 : 8))
+            layout {
+                HStack(spacing: 8) {
+                    maneuverIcon(symbol, compact: compact)
                     details
-                    Spacer(minLength: 0)
-                    rideControls
+                        .frame(maxWidth: .infinity, alignment: .leading)
                 }
-            } else {
-                HStack {
-                    Spacer(minLength: 0)
-                    rideControls
-                }
-                HStack(alignment: .center, spacing: 14) {
-                    maneuverIcon(symbol, compact: false)
-                    details
-                }
+                rideControls
             }
 
             if let upcoming, steps.indices.contains(upcoming + 1), distanceToStep <= 250 {
@@ -1768,7 +1762,7 @@ struct ContentView: View {
     private func maneuverIcon(_ symbol: String, compact: Bool) -> some View {
         Image(systemName: symbol)
             .font(.system(size: compact ? 29 : 45, weight: .heavy))
-            .frame(width: compact ? 34 : 54)
+            .frame(width: compact ? 34 : 42)
             .accessibilityHidden(true)
     }
 
@@ -1794,6 +1788,7 @@ struct ContentView: View {
                 Image(systemName: muteRideDirections ? "speaker.slash.fill" : "speaker.wave.2.fill")
                     .font(.subheadline.weight(.semibold))
                     .frame(width: 44, height: 44)
+                    .background(.white.opacity(0.18), in: RoundedRectangle(cornerRadius: 12))
                     .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
@@ -1806,8 +1801,8 @@ struct ContentView: View {
                     .font(.subheadline.weight(.semibold))
                     .padding(.horizontal, 10)
                     .frame(minHeight: 44)
-                    .background(.black.opacity(0.2), in: Capsule())
-                    .foregroundStyle(.white)
+                    .background(.white, in: Capsule())
+                    .foregroundStyle(Color(red: 0.03, green: 0.29, blue: 0.76))
             }
             .buttonStyle(.plain)
         }
@@ -1831,10 +1826,8 @@ struct ContentView: View {
                 Text(rerouteMessage)
                     .font(.subheadline)
                     .foregroundStyle(.secondary)
-            }
-
-            if let activeRoute = route, let terrain = routeTerrain[activeRoute.id], let steepest = terrain.steepest, steepest >= 6 {
-                Label("Steep climb ahead · \(steepest.formatted(.number.precision(.fractionLength(1))))%", systemImage: "mountain.2")
+            } else if let activeRoute = route, let terrain = routeTerrain[activeRoute.id], let steepest = terrain.steepest, steepest >= 6 {
+                Label("Steepest on route · \(steepest.formatted(.number.precision(.fractionLength(1))))%", systemImage: "mountain.2")
                     .font(.subheadline.weight(.semibold))
                     .foregroundStyle(.orange)
                     .frame(maxWidth: .infinity, alignment: .leading)
@@ -1843,24 +1836,17 @@ struct ContentView: View {
 
             TimelineView(.periodic(from: .now, by: 30)) { context in
                 let arrival = context.date.addingTimeInterval(seconds).formatted(date: .omitted, time: .shortened)
-                VStack(spacing: compact ? 5 : 10) {
-                    HStack(spacing: 4) {
-                        rideMetric(String(format: "%.1f", gps.speed), label: "km/h")
-                        Divider()
-                        rideMetric(formatDistance(distance), label: "Remaining")
-                        Divider()
-                        rideMetric(formatRideTime(seconds), label: "Time left")
-                        if compact {
-                            Divider()
-                            rideMetric(arrival, label: "Arrival")
-                        }
-                    }
-                    .fixedSize(horizontal: false, vertical: true)
-                    if !compact {
-                        Divider()
-                        Text("Arrival \(arrival)")
-                            .font(.title3.weight(.semibold))
-                            .monospacedDigit()
+                let metrics = [
+                    (String(format: "%.1f", gps.speed), "km/h"),
+                    (formatDistance(distance), "Distance left"),
+                    (formatRideTime(seconds), "Time left"),
+                    (arrival, "Arrival")
+                ]
+                let columns = Array(repeating: GridItem(.flexible(), spacing: 8),
+                                    count: dynamicTypeSize.isAccessibilitySize ? 2 : 4)
+                LazyVGrid(columns: columns, spacing: 10) {
+                    ForEach(metrics.indices, id: \.self) { index in
+                        rideMetric(metrics[index].0, label: metrics[index].1)
                     }
                 }
             }
@@ -1874,7 +1860,7 @@ struct ContentView: View {
     private func rideMetric(_ value: String, label: String) -> some View {
         VStack(spacing: 4) {
             Text(value)
-                .font(.system(size: verticalSizeClass == .compact ? compactRideMetricSize : rideMetricSize,
+                .font(.system(size: verticalSizeClass == .compact ? compactRideMetricSize : min(rideMetricSize, 29),
                               weight: .heavy))
                 .monospacedDigit()
                 .lineLimit(1)
