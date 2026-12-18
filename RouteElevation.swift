@@ -163,6 +163,13 @@ private actor TerrainTiles {
 struct RouteTerrain {
     let ascent: Int
     let steepest: Double?
+    let climbs: [(start: Double, grade: Int)]
+
+    func upcomingClimb(at fraction: Double, distance: Double) -> (metres: Double, grade: Int)? {
+        let position = fraction * distance
+        guard let next = climbs.first(where: { $0.start > position }), next.start - position <= 500 else { return nil }
+        return (next.start - position, next.grade)
+    }
 }
 
 struct RouteElevationView: View {
@@ -181,15 +188,21 @@ struct RouteElevationView: View {
         let span = Int(ceil(100 / max(1, spacing)))
         let distance = Double(span) * spacing
         let steepest: Double?
+        var climbs: [(start: Double, grade: Int)] = []
         // Use at least 100 m to avoid exaggerating single noisy terrain samples.
         if span < profile.heights.count, distance >= 100, spacing <= 125 {
             let heights = profile.heights
-            steepest = zip(heights, heights.dropFirst(span))
-                .map { max(0, ($1 - $0) / distance * 100) }.max()
+            let grades = zip(heights, heights.dropFirst(span)).map { max(0, ($1 - $0) / distance * 100) }
+            steepest = grades.max()
+            for index in grades.indices where grades[index] >= 6 {
+                if index == 0 || grades[index - 1] < 6 {
+                    climbs.append((Double(index) * spacing, Int(grades[index].rounded())))
+                }
+            }
         } else {
             steepest = nil
         }
-        return RouteTerrain(ascent: profile.ascent, steepest: steepest)
+        return RouteTerrain(ascent: profile.ascent, steepest: steepest, climbs: climbs)
     }
 
     private static func profile(for polyline: MKPolyline) async throws -> ElevationProfile {
@@ -198,43 +211,36 @@ struct RouteElevationView: View {
     }
 
     var body: some View {
-        HStack(spacing: 12) {
-            VStack(alignment: .leading, spacing: 2) {
-                Text("Elevation")
-                    .font(.caption.weight(.semibold))
+        VStack(spacing: 4) {
+            HStack {
+                Text("Elevation profile").font(.subheadline.bold())
+                Spacer()
                 if let profile {
-                    Text("+\(profile.ascent) m ascent")
-                        .font(.caption2.monospacedDigit())
-                        .foregroundStyle(.secondary)
-                    if let grade = Self.terrain(profile, distance: routeDistance).steepest {
-                        Text("\(grade.formatted(.number.precision(.fractionLength(1))))% max climb")
-                            .font(.caption2.monospacedDigit())
-                            .foregroundStyle(.secondary)
-                    }
-                    Link("Terrain credits",
-                         destination: URL(string: "https://github.com/tilezen/joerd/blob/master/docs/attribution.md")!)
-                        .font(.caption2)
+                    let descent = max(0, profile.ascent + Int(((profile.heights.first ?? 0) - (profile.heights.last ?? 0)).rounded()))
+                    Text("↑ \(profile.ascent) m · ↓ \(descent) m").font(.caption.monospacedDigit())
                 }
+                Link(destination: URL(string: "https://github.com/tilezen/joerd/blob/master/docs/attribution.md")!) {
+                    Image(systemName: "info.circle")
+                }.accessibilityLabel("Terrain credits")
             }
-
             if let profile {
                 chart(profile)
+                HStack {
+                    ForEach(0..<5, id: \.self) { index in
+                        if index > 0 { Spacer(minLength: 0) }
+                        Text(String(format: "%.1f km", routeDistance * Double(index) / 4000))
+                    }
+                }
+                .font(.caption2).foregroundStyle(.secondary)
             } else if unavailable {
-                Text("Elevation unavailable")
-                    .font(.caption2)
-                    .foregroundStyle(.secondary)
-                    .frame(maxWidth: .infinity, alignment: .trailing)
+                Text("Elevation unavailable").font(.caption)
             } else {
-                ProgressView()
-                    .controlSize(.small)
-                    .accessibilityLabel("Loading elevation")
-                    .frame(maxWidth: .infinity, alignment: .trailing)
+                ProgressView().controlSize(.small).accessibilityLabel("Loading elevation")
             }
         }
-        .padding(.horizontal, 17)
-        .padding(.vertical, 4)
-        .frame(minHeight: 56)
-        .background(.regularMaterial)
+        .padding(9)
+        .overlay(RoundedRectangle(cornerRadius: 16).stroke(.quaternary))
+        .padding(.horizontal, 10).padding(.top, 6)
         .task {
             guard profile == nil else { return }
             unavailable = false
@@ -251,6 +257,13 @@ struct RouteElevationView: View {
     private func chart(_ profile: ElevationProfile) -> some View {
         HStack(spacing: 6) {
             Canvas { context, size in
+                for index in 0...4 {
+                    var grid = Path()
+                    let y = size.height * CGFloat(index) / 4
+                    grid.move(to: CGPoint(x: 0, y: y))
+                    grid.addLine(to: CGPoint(x: size.width, y: y))
+                    context.stroke(grid, with: .color(.secondary.opacity(0.22)), lineWidth: 0.6)
+                }
                 let inset: CGFloat = 3
                 let span = Double(profile.maximum - profile.minimum)
                 let points = profile.heights.enumerated().map { index, height in

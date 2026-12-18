@@ -50,13 +50,6 @@ jobs:
           swiftc GeofabrikExtract.swift Tests/GeofabrikExtractTests.swift -o "$RUNNER_TEMP/geofabrik-test"
           "$RUNNER_TEMP/geofabrik-test" Tests/Fixtures/geofabrik-index.json
 
-      - name: Install native build tools
-        run: |
-          brew install cmake ninja pkgconf autoconf autoconf-archive automake libtool xcodegen
-          mkdir -p "$RUNNER_TEMP/build-tools"
-          ln -s "$(brew --prefix libtool)/bin/glibtoolize" "$RUNNER_TEMP/build-tools/libtoolize"
-          echo "$RUNNER_TEMP/build-tools" >> "$GITHUB_PATH"
-
       - name: Prepare dependency and framework caches
         id: sdk
         run: |
@@ -71,6 +64,14 @@ jobs:
             NativeValhalla/valhalla-default.json
             NativeValhalla/upstream-licenses
           key: bikenav-valhalla-v1-${{ runner.arch }}-${{ steps.sdk.outputs.version }}-${{ hashFiles('scripts/build_ios_valhalla.sh', 'NativeValhalla/*.cc', 'NativeValhalla/*.h') }}
+
+      - name: Install native build tools
+        if: steps.native.outputs.cache-hit != 'true'
+        run: |
+          brew install cmake ninja pkgconf autoconf autoconf-archive automake libtool
+          mkdir -p "$RUNNER_TEMP/build-tools"
+          ln -s "$(brew --prefix libtool)/bin/glibtoolize" "$RUNNER_TEMP/build-tools/libtoolize"
+          echo "$RUNNER_TEMP/build-tools" >> "$GITHUB_PATH"
 
       - uses: actions/cache/restore@v4
         if: steps.native.outputs.cache-hit != 'true'
@@ -132,6 +133,7 @@ jobs:
 
       - name: Generate Xcode project
         run: |
+          brew install xcodegen
           xcodebuild -version
           mkdir -p VendorLicenses
           cp -R NativeValhalla/upstream-licenses/. VendorLicenses/

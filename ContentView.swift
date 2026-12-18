@@ -246,14 +246,14 @@ struct ContentView: View {
     private let rideHistoryStore = RideHistoryStore()
     @State private var favouriteToAdd: FavouriteDestination?
     @State private var favouriteToRename: FavouriteDestination?
-    @ScaledMetric(relativeTo: .largeTitle) private var turnDistanceSize: CGFloat = 43
+    @ScaledMetric(relativeTo: .largeTitle) private var turnDistanceSize: CGFloat = 32
     @ScaledMetric(relativeTo: .title) private var compactTurnDistanceSize: CGFloat = 29
     @ScaledMetric(relativeTo: .title2) private var rideMetricSize: CGFloat = 35
     @ScaledMetric(relativeTo: .title2) private var compactRideMetricSize: CGFloat = 28
 
     private let plannerPadding: CGFloat = 17
     private let planningMapControlSize: CGFloat = 39
-    private let navigationMapControlSize: CGFloat = 59
+    @State private var satelliteMap = false
     @State private var showingSavedRoutes = false
     @State private var showingWaypoints = false
     @State private var namingRoute = false
@@ -502,7 +502,7 @@ struct ContentView: View {
             // Top panel
 
             if navigating {
-                navigationHeader
+                navigationHeader.zIndex(1)
             } else {
                 searchPanel
             }
@@ -513,6 +513,7 @@ struct ContentView: View {
                 mapPanel
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
                     .clipped()
+                    .padding(.vertical, navigating ? -22 : 0)
 
                 if !navigating, activeOfflineRide == nil, let route {
                     RouteElevationView(polyline: route.polyline, routeDistance: route.distance)
@@ -522,7 +523,7 @@ struct ContentView: View {
                 // Bottom panel
 
                 if navigating {
-                    navigationFooter
+                    navigationFooter.zIndex(1)
 
                 } else if let route = route {
                     routePreview(route)
@@ -607,24 +608,37 @@ struct ContentView: View {
             NavigationMap(route: route?.polyline, destination: destination?.location.coordinate,
                           location: gps.location, compass: gps.heading,
                           followsHeading: rotateNavigationMap, reduceMotion: reduceMotion,
-                          zoomResetRequest: navigationZoomReset)
+                          zoomResetRequest: navigationZoomReset, satellite: satelliteMap)
                 .overlay(alignment: .bottomTrailing) {
-                    Button {
-                        rotateNavigationMap.toggle()
-                        navigationZoomReset += 1
-                    } label: {
-                        Image(systemName: rotateNavigationMap ? NavigationMap.arrow : "location.north")
-                            .font(.title2)
-                            .frame(width: navigationMapControlSize, height: navigationMapControlSize)
-                            .background(.regularMaterial, in: Circle())
-                            .shadow(radius: 3)
+                    VStack(spacing: 10) {
+                        Button {
+                            satelliteMap.toggle()
+                        } label: {
+                            Image(systemName: satelliteMap ? "map" : "square.3.layers.3d")
+                                .foregroundStyle(.primary)
+                        }
+                        .accessibilityLabel(satelliteMap ? "Show street map" : "Show satellite map")
+                        Button {
+                            rotateNavigationMap.toggle()
+                            navigationZoomReset += 1
+                        } label: {
+                            Image(systemName: rotateNavigationMap ? NavigationMap.arrow : "location.north")
+                                .foregroundStyle(.blue)
+                        }
+                        .accessibilityLabel(rotateNavigationMap ? "Switch to north up" : "Follow phone heading")
+                        .accessibilityHint("Resets the map zoom")
                     }
-                    .accessibilityLabel(rotateNavigationMap ? "Switch to north up" : "Follow phone heading")
-                    .accessibilityHint("Resets the map zoom")
-                    .padding()
+                    .buttonStyle(MapControlStyle())
+                    .padding(.trailing, 12).padding(.bottom, 35)
+                }
+                .overlay(alignment: .bottomLeading) {
+                    rideNotice
+                        .padding(.leading, 10).padding(.trailing, 70).padding(.bottom, 33)
                 }
         } else {
             planningMap
+                .clipShape(RoundedRectangle(cornerRadius: 18))
+                .padding(.horizontal, 10)
         }
     }
 
@@ -688,8 +702,12 @@ struct ContentView: View {
     private var searchPanel: some View {
         VStack(alignment: .leading, spacing: 6) {
             HStack {
-                Label("BikeNav", systemImage: "bicycle")
+                Image(systemName: "bicycle")
                     .font(.title3.bold())
+                    .foregroundStyle(.white)
+                    .frame(width: 36, height: 36)
+                    .background(.blue, in: RoundedRectangle(cornerRadius: 10))
+                Text("BikeNav").font(.title2.bold()).minimumScaleFactor(0.75).lineLimit(1)
 
                 Spacer()
 
@@ -713,17 +731,31 @@ struct ContentView: View {
             .pickerStyle(.segmented)
             .disabled(calculating)
 
-            addressInput(.start, text: $startText)
-            if planningMode == .destination {
-                addressInput(.destination, text: $destinationText)
-            } else if focusedAddress == nil {
-                loopDistanceInput
+            HStack(spacing: 8) {
+                VStack(spacing: 6) {
+                    addressInput(.start, text: $startText)
+                    if planningMode == .destination {
+                        addressInput(.destination, text: $destinationText)
+                    }
+                }
+                if planningMode == .destination {
+                    Button(action: swapEndpoints) {
+                        Image(systemName: "arrow.up.arrow.down")
+                            .frame(width: 40, height: 44)
+                            .background(.background, in: RoundedRectangle(cornerRadius: 12))
+                            .overlay(RoundedRectangle(cornerRadius: 12).stroke(.quaternary))
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(calculating || destinationText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ||
+                              (!hasCustomStart && gps.location == nil))
+                    .accessibilityLabel("Swap start and destination")
+                }
             }
+            if planningMode == .loop && focusedAddress == nil { loopDistanceInput }
 
             if focusedAddress == nil {
                 activeRouteSettingsSummary
                 osmDownloadStatus
-                waypointCountButton.disabled(calculating)
             }
 
             routePlanningActions
@@ -736,7 +768,21 @@ struct ContentView: View {
         }
         .padding(.horizontal, plannerPadding)
         .padding(.vertical, 6)
-        .background(.regularMaterial)
+        .background(Color(uiColor: .systemBackground))
+    }
+
+    private func swapEndpoints() {
+        focusedAddress = nil
+        let previousStart = customStart ?? (hasCustomStart ? nil : gps.location.map { RoutePoint($0.coordinate).mapItem })
+        let previousName = hasCustomStart ? startText : "Current location"
+        customStart = pinnedDestination?.mapItem ?? destination
+        startText = destinationText
+        destinationText = previousName
+        pinnedDestination = previousStart.map {
+            RideWaypoint(name: previousName, point: RoutePoint($0.location.coordinate))
+        }
+        waypoints.reverse()
+        clearRoute()
     }
 
     @ViewBuilder
@@ -824,12 +870,18 @@ struct ContentView: View {
     }
 
     private func plannerToolbarIcon(_ symbol: String, label: String) -> some View {
-        Image(systemName: symbol)
-            .font(.subheadline.weight(.semibold))
-            .foregroundStyle(.white)
-            .frame(width: 36, height: 36)
-            .background(.blue, in: RoundedRectangle(cornerRadius: 10))
-            .accessibilityLabel(label)
+        HStack(spacing: 4) {
+            Image(systemName: symbol)
+            if symbol == "gearshape.fill" && !dynamicTypeSize.isAccessibilitySize {
+                Text("Settings").font(.caption.bold()).lineLimit(1)
+            }
+        }
+        .font(.subheadline.weight(.semibold))
+        .foregroundStyle(.blue)
+        .padding(.horizontal, 6)
+        .frame(minWidth: 33, minHeight: 36)
+        .background(.blue.opacity(0.1), in: RoundedRectangle(cornerRadius: 11))
+        .accessibilityLabel(label)
     }
 
     private var routePlanningActions: some View {
@@ -839,9 +891,11 @@ struct ContentView: View {
             : AnyLayout(HStackLayout(spacing: 10))
 
         return layout {
-            previewRouteButton(expands: showsRouteDetails)
+            previewRouteButton(expands: true)
             if showsRouteDetails {
                 routeDetailsButton
+            } else if focusedAddress == nil && !calculating {
+                waypointCountButton
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
@@ -864,20 +918,55 @@ struct ContentView: View {
         return settings
     }
 
-    @ViewBuilder
     private var activeRouteSettingsSummary: some View {
-        let settings = activeRouteSettings
-        if !settings.isEmpty {
-            VStack(alignment: .leading, spacing: 2) {
-                Text("Route settings")
-                    .fontWeight(.semibold)
-                    .accessibilityAddTraits(.isHeader)
-                ForEach(settings, id: \.self) { setting in
-                    Text("• \(setting)")
+        VStack(alignment: .leading, spacing: 6) {
+            HStack {
+                Button {
+                    loopDistanceFocused = false
+                    showingRideOptions = true
+                } label: {
+                    HStack {
+                        Text("Route preferences").font(.headline).foregroundStyle(.primary)
+                        Image(systemName: "chevron.right").font(.caption.bold())
+                    }
+                }
+                .buttonStyle(.plain)
+                Spacer()
+                if !routeOptions.isEmpty { waypointCountButton }
+            }
+            if let route {
+                Text("\(route.usesOpenStreetMap ? "OSM" : "Apple Maps") · \(formatDistance(route.distance)) · \(routeMinutes(route)) min")
+                    .font(.caption).foregroundStyle(.secondary)
+            }
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 6) {
+                    ForEach(activeRouteSettings.isEmpty ? ["Apple Maps"] : activeRouteSettings, id: \.self) { setting in
+                        Button {
+                            loopDistanceFocused = false
+                            showingRideOptions = true
+                        } label: {
+                            Label(setting, systemImage: preferenceIcon(setting))
+                                .font(.caption.weight(.medium))
+                                .padding(.horizontal, 9).frame(minHeight: 31)
+                                .background(.blue.opacity(0.1), in: RoundedRectangle(cornerRadius: 9))
+                        }
+                    }
                 }
             }
-            .font(.subheadline)
-            .foregroundStyle(Color.accentColor)
+        }
+        .disabled(calculating)
+        .padding(9)
+        .overlay(RoundedRectangle(cornerRadius: 14).stroke(.quaternary))
+    }
+
+    private func preferenceIcon(_ setting: String) -> String {
+        switch setting {
+        case "E-bike": "bolt.fill"
+        case "Prefer gentler climbs": "mountain.2"
+        case "Prefer cycleways": "shield"
+        case "Avoid ferries": "ferry"
+        case "Fastest": "timer"
+        default: "bicycle"
         }
     }
 
@@ -885,25 +974,18 @@ struct ContentView: View {
         let label = waypoints.isEmpty ? "Add waypoint" :
             (waypoints.count == 1 ? "1 waypoint" : "\(waypoints.count) waypoints")
         return Button(action: editWaypoints) {
-            previewActionLabel.hidden().accessibilityHidden(true)
-                .overlay {
-                    HStack(spacing: 6) {
-                        Image(systemName: "mappin")
-                        Text(label)
-                            .lineLimit(1)
-                            .minimumScaleFactor(0.75)
-                    }
-                    .font(.subheadline.weight(.semibold))
-                }
+            Label(label, systemImage: "mappin")
+                .font(.subheadline.weight(.semibold))
+                .lineLimit(1).minimumScaleFactor(0.7)
+                .frame(maxWidth: routeOptions.isEmpty ? .infinity : nil)
         }
-        .buttonStyle(PlanningPillStyle(foreground: .primary, background: .secondary.opacity(0.16)))
-        .accessibilityLabel(label)
-        .accessibilityHint("Open the waypoint list to search or reorder stops")
+        .buttonStyle(PlanningPillStyle(foreground: .blue, background: .blue.opacity(0.1),
+                                       minimumHeight: routeOptions.isEmpty ? 38 : 28))
     }
 
     private var previewActionLabel: some View {
         HStack(spacing: 6) {
-            Image(systemName: "bicycle")
+            Image(systemName: "play.fill")
             Text(planningMode == .loop ? "Preview loops" : "Preview route")
         }
         .font(.subheadline.weight(.semibold))
@@ -974,26 +1056,13 @@ struct ContentView: View {
 
     private func addressInput(_ field: AddressField, text: Binding<String>) -> some View {
         HStack(spacing: 10) {
-            Image(systemName: field.icon)
-                .foregroundStyle(.secondary)
+            Image(systemName: field == .start ? "record.circle.fill" : "mappin.circle.fill")
+                .foregroundStyle(field == .start ? Color.green : Color.red)
                 .frame(width: 20)
                 .accessibilityHidden(true)
-
-            VStack(alignment: .leading, spacing: 0) {
-                Text(field.label)
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                    .accessibilityHidden(true)
-                // Size both rows from the same text line as the editor switches between prompt and value.
-                Text("Ag")
-                    .hidden()
-                    .accessibilityHidden(true)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .overlay(alignment: .leading) {
-                        addressTextField(field, text: text)
-                    }
-            }
-            .font(.subheadline)
+            addressTextField(field, text: text)
+                .font(.body)
+                .frame(maxWidth: .infinity, alignment: .leading)
 
             if !text.wrappedValue.isEmpty {
                 Button {
@@ -1015,8 +1084,9 @@ struct ContentView: View {
         .disabled(calculating)
         .padding(.horizontal, 12)
         .padding(.vertical, 2)
-        .frame(minHeight: 36)
-        .background(Color.gray.opacity(0.12), in: RoundedRectangle(cornerRadius: 10))
+        .frame(minHeight: 38)
+        .background(Color.gray.opacity(0.035), in: RoundedRectangle(cornerRadius: 12))
+        .overlay(RoundedRectangle(cornerRadius: 12).stroke(.quaternary).allowsHitTesting(false))
     }
 
     private func addressTextField(_ field: AddressField, text: Binding<String>) -> some View {
@@ -1344,7 +1414,8 @@ struct ContentView: View {
         Button {
             showingRouteDetails = true
         } label: {
-            Text(routeOptions.count > 1 ? "Alternative routes" : "Route details")
+            Label(routeOptions.count > 1 ? "Alternative routes" : "Route details", systemImage: "arrow.triangle.branch")
+                .lineLimit(1).minimumScaleFactor(0.7)
                 .multilineTextAlignment(.center)
                 .frame(maxWidth: .infinity)
         }
@@ -1738,6 +1809,8 @@ struct ContentView: View {
                         .frame(maxWidth: .infinity, alignment: .leading)
                 }
                 rideControls
+                    .padding(.leading, 12)
+                    .overlay(alignment: .leading) { Rectangle().fill(.white.opacity(0.35)).frame(width: 1) }
             }
 
             if let upcoming, steps.indices.contains(upcoming + 1), distanceToStep <= 250 {
@@ -1756,7 +1829,12 @@ struct ContentView: View {
         .padding(.horizontal, 16)
         .padding(.vertical, compact ? 5 : 10)
         .foregroundStyle(.white)
-        .background(Color(red: 0.03, green: 0.29, blue: 0.76))
+        .background {
+            LinearGradient(colors: [Color(red: 0, green: 0.45, blue: 1), Color(red: 0, green: 0.32, blue: 0.85)],
+                           startPoint: .top, endPoint: .bottom)
+                .clipShape(UnevenRoundedRectangle(bottomLeadingRadius: 22, bottomTrailingRadius: 22))
+                .ignoresSafeArea(edges: .top)
+        }
     }
 
     private func maneuverIcon(_ symbol: String, compact: Bool) -> some View {
@@ -1801,7 +1879,7 @@ struct ContentView: View {
                     .font(.subheadline.weight(.semibold))
                     .padding(.horizontal, 10)
                     .frame(minHeight: 44)
-                    .background(.white, in: Capsule())
+                    .background(.white, in: RoundedRectangle(cornerRadius: 14))
                     .foregroundStyle(Color(red: 0.03, green: 0.29, blue: 0.76))
             }
             .buttonStyle(.plain)
@@ -1812,77 +1890,78 @@ struct ContentView: View {
 
     // MARK: - Navigation Footer
 
+    @ViewBuilder
+    private var rideNotice: some View {
+        if rerouteTask != nil {
+            ProgressView("Recalculating…").padding(10).background(.regularMaterial, in: Capsule())
+        } else if let rerouteMessage {
+            Text(rerouteMessage).font(.subheadline.bold()).padding(10).background(.regularMaterial, in: Capsule())
+        } else if let route, let terrain = routeTerrain[route.id],
+                  let climb = terrain.upcomingClimb(at: rideProgress?.fractionComplete ?? 0,
+                                                    distance: route.distance) {
+            Label("\(climb.grade)% climb ahead · \(formatDistance(climb.metres))", systemImage: "mountain.2.fill")
+                .font(.subheadline.bold())
+                .foregroundStyle(.black)
+                .padding(10)
+                .background(Color(red: 1, green: 0.89, blue: 0.52), in: RoundedRectangle(cornerRadius: 15))
+        }
+    }
+
     private var navigationFooter: some View {
         let fraction = 1 - (rideProgress?.fractionComplete ?? 0)
         let distance = (route?.distance ?? 0) * fraction
         let seconds = (route?.expectedTravelTime ?? 0) * fraction
+        let minutes = Int(ceil(max(0, seconds) / 60))
         let compact = verticalSizeClass == .compact
-
-        return VStack(spacing: 8) {
-            if rerouteTask != nil {
-                ProgressView("Recalculating route…")
-                    .font(.subheadline)
-            } else if let rerouteMessage {
-                Text(rerouteMessage)
-                    .font(.subheadline)
-                    .foregroundStyle(.secondary)
-            } else if let activeRoute = route, let terrain = routeTerrain[activeRoute.id], let steepest = terrain.steepest, steepest >= 6 {
-                Label("Steepest on route · \(steepest.formatted(.number.precision(.fractionLength(1))))%", systemImage: "mountain.2")
-                    .font(.subheadline.weight(.semibold))
-                    .foregroundStyle(.orange)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .padding(.horizontal, 12)
-            }
-
-            TimelineView(.periodic(from: .now, by: 30)) { context in
-                let arrival = context.date.addingTimeInterval(seconds).formatted(date: .omitted, time: .shortened)
-                let metrics = [
-                    (String(format: "%.1f", gps.speed), "km/h"),
-                    (formatDistance(distance), "Distance left"),
-                    (formatRideTime(seconds), "Time left"),
-                    (arrival, "Arrival")
-                ]
-                let columns = Array(repeating: GridItem(.flexible(), spacing: 8),
-                                    count: dynamicTypeSize.isAccessibilitySize ? 2 : 4)
-                LazyVGrid(columns: columns, spacing: 10) {
-                    ForEach(metrics.indices, id: \.self) { index in
-                        rideMetric(metrics[index].0, label: metrics[index].1)
+        let columns = dynamicTypeSize.isAccessibilitySize ? 2 : 4
+        return TimelineView(.periodic(from: .now, by: 30)) { context in
+            let arrival = context.date.addingTimeInterval(seconds)
+            let clock = Calendar.current.dateComponents([.hour, .minute], from: arrival)
+            let metrics = [
+                (String(format: "%.1f", gps.speed), "km/h"),
+                (distance >= 1000 ? String(format: "%.1f", distance / 1000) : String(Int(distance)),
+                 distance >= 1000 ? "km\nremaining" : "m\nremaining"),
+                (minutes >= 60 ? String(format: "%d:%02d", minutes / 60, minutes % 60) : String(minutes),
+                 minutes >= 60 ? "h:min\nremaining" : "min\nremaining"),
+                (String(format: "%02d:%02d", clock.hour ?? 0, clock.minute ?? 0), "Arrival")
+            ]
+            LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 0), count: columns), spacing: 10) {
+                ForEach(metrics.indices, id: \.self) { index in
+                    VStack(spacing: 4) {
+                        Text(metrics[index].0)
+                            .font(.system(size: compact ? compactRideMetricSize : (index == 0 ? rideMetricSize : 26),
+                                          weight: .bold))
+                            .monospacedDigit().lineLimit(1).minimumScaleFactor(0.55)
+                            .frame(height: compact ? compactRideMetricSize + 4 : rideMetricSize + 4)
+                        Text(metrics[index].1)
+                            .font(.footnote.weight(.medium))
+                            .foregroundStyle(.secondary)
+                            .multilineTextAlignment(.center)
+                            .lineLimit(2, reservesSpace: true)
+                            .minimumScaleFactor(0.75)
                     }
+                    .frame(maxWidth: .infinity)
+                    .overlay(alignment: .leading) {
+                        if index % columns != 0 { Divider() }
+                    }
+                    .accessibilityElement(children: .combine)
                 }
             }
         }
-        .padding(.horizontal, 12)
-        .padding(.vertical, compact ? 10 : 17)
-        .frame(maxWidth: .infinity)
-        .background(.regularMaterial)
-    }
-
-    private func rideMetric(_ value: String, label: String) -> some View {
-        VStack(spacing: 4) {
-            Text(value)
-                .font(.system(size: verticalSizeClass == .compact ? compactRideMetricSize : min(rideMetricSize, 29),
-                              weight: .heavy))
-                .monospacedDigit()
-                .lineLimit(1)
-                .minimumScaleFactor(0.65)
-            Text(label)
-                .font(.subheadline.weight(.medium))
-                .lineLimit(1)
-                .minimumScaleFactor(0.75)
-                .foregroundStyle(.secondary)
+        .padding(.horizontal, 6)
+        .padding(.top, compact ? 8 : 20)
+        .padding(.bottom, compact ? 4 : 12)
+        .background {
+            Color(uiColor: .systemBackground)
+                .clipShape(UnevenRoundedRectangle(topLeadingRadius: 22, topTrailingRadius: 22))
+                .ignoresSafeArea(edges: .bottom)
         }
-        .frame(maxWidth: .infinity)
-        .accessibilityElement(children: .combine)
-    }
-
-    private func formatRideTime(_ seconds: TimeInterval) -> String {
-        let minutes = max(0, Int(ceil(seconds / 60)))
-        if minutes >= 60 {
-            return "\(minutes / 60) h \(minutes % 60) m"
+        .task(id: route?.id) {
+            guard let route, activeOfflineRide == nil, routeTerrain[route.id] == nil,
+                  let terrain = try? await RouteElevationView.terrain(for: route), !Task.isCancelled else { return }
+            routeTerrain[route.id] = terrain
         }
-        return "\(minutes) min"
     }
-
 
     // MARK: - Calculate Bicycle Route
 
@@ -2686,12 +2765,23 @@ private struct FavouriteNameEditor: View {
     }
 }
 
+private struct MapControlStyle: ButtonStyle {
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .font(.title3.weight(.semibold))
+            .frame(width: 46, height: 46)
+            .background(Color(uiColor: .systemBackground), in: RoundedRectangle(cornerRadius: 14))
+            .shadow(color: .black.opacity(0.18), radius: 4, y: 2)
+            .opacity(configuration.isPressed ? 0.65 : 1)
+    }
+}
+
 private struct PlanningPillStyle: ButtonStyle {
     @Environment(\.isEnabled) private var isEnabled
 
     let foreground: Color
     let background: Color
-    var minimumHeight: CGFloat = 26
+    var minimumHeight: CGFloat = 38
 
     func makeBody(configuration: Configuration) -> some View {
         configuration.label
@@ -2699,8 +2789,8 @@ private struct PlanningPillStyle: ButtonStyle {
             .padding(.vertical, 2)
             .frame(minHeight: minimumHeight)
             .foregroundStyle(foreground)
-            .background(background, in: Capsule())
-            .contentShape(Capsule())
+            .background(background, in: RoundedRectangle(cornerRadius: 10))
+            .contentShape(Rectangle())
             .opacity(isEnabled ? (configuration.isPressed ? 0.75 : 1) : 0.5)
     }
 }

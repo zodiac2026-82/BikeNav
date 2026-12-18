@@ -12,6 +12,7 @@ struct NavigationMap: UIViewRepresentable {
     let followsHeading: Bool
     let reduceMotion: Bool
     let zoomResetRequest: Int
+    let satellite: Bool
 
     func makeCoordinator() -> Coordinator { Coordinator() }
 
@@ -27,6 +28,13 @@ struct NavigationMap: UIViewRepresentable {
     }
 
     func updateUIView(_ map: MKMapView, context: Context) {
+        if satellite != (map.preferredConfiguration is MKHybridMapConfiguration) {
+            if satellite {
+                map.preferredConfiguration = MKHybridMapConfiguration(elevationStyle: .realistic)
+            } else {
+                map.preferredConfiguration = MKStandardMapConfiguration(elevationStyle: .realistic)
+            }
+        }
         context.coordinator.update(route: route, destination: destination, location: location,
                                    compass: compass, followsHeading: followsHeading, reduceMotion: reduceMotion,
                                    zoomResetRequest: zoomResetRequest)
@@ -56,7 +64,7 @@ struct NavigationMap: UIViewRepresentable {
 
         private static let defaultCameraDistance: CLLocationDistance = 520
         private static let cameraPitch: CGFloat = 50
-        private static let riderAnchor: CGFloat = 0.85
+        private static let riderAnchor: CGFloat = 0.74
         private weak var map: MKMapView?
         private var frames: CADisplayLink?
         private var route: MKPolyline?
@@ -294,7 +302,7 @@ struct NavigationMap: UIViewRepresentable {
 
         private func orientArrow(in map: MKMapView) {
             guard let marker = map.view(for: rider) as? RiderView else { return }
-            marker.arrow.transform = CGAffineTransform(rotationAngle: (delta(heading, arrowHeading) - 45) * .pi / 180)
+            marker.arrow.transform = CGAffineTransform(rotationAngle: (delta(heading, arrowHeading)) * .pi / 180)
         }
 
         private func delta(_ from: Double, _ to: Double) -> Double {
@@ -310,7 +318,7 @@ struct NavigationMap: UIViewRepresentable {
             let renderer = MKPolylineRenderer(polyline: line)
             let isCasing = line === routeCasing
             renderer.strokeColor = isCasing ? UIColor.white : UIColor.systemBlue
-            renderer.lineWidth = isCasing ? 10 : 6
+            renderer.lineWidth = isCasing ? 14 : 10
             renderer.lineJoin = .round
             renderer.lineCap = .round
             return renderer
@@ -319,7 +327,7 @@ struct NavigationMap: UIViewRepresentable {
         func mapView(_ mapView: MKMapView, viewFor annotation: MKAnnotation) -> MKAnnotationView? {
             guard annotation === rider else { return nil }
             let marker = RiderView(annotation: annotation, reuseIdentifier: "BikeNavRider")
-            marker.arrow.transform = CGAffineTransform(rotationAngle: (delta(heading, arrowHeading) - 45) * .pi / 180)
+            marker.arrow.transform = CGAffineTransform(rotationAngle: (delta(heading, arrowHeading)) * .pi / 180)
             return marker
         }
     }
@@ -330,17 +338,30 @@ struct NavigationMap: UIViewRepresentable {
 
         override init(annotation: MKAnnotation?, reuseIdentifier: String?) {
             super.init(annotation: annotation, reuseIdentifier: reuseIdentifier)
-            bounds = CGRect(x: 0, y: 0, width: 34, height: 34)
-            backgroundColor = .white
-            layer.cornerRadius = 17
+            bounds = CGRect(x: 0, y: 0, width: 44, height: 44)
+            backgroundColor = .systemBlue
+            layer.cornerRadius = 22
+            layer.borderWidth = 2
+            layer.borderColor = UIColor.white.cgColor
             layer.shadowColor = UIColor.black.cgColor
             layer.shadowOpacity = 0.25
             layer.shadowRadius = 2
             layer.shadowOffset = CGSize(width: 0, height: 1)
             arrow.tintColor = .systemBlue
             arrow.contentMode = .center
-            arrow.frame = bounds
+            arrow.frame = bounds.insetBy(dx: -16, dy: -16)
+            arrow.contentMode = .top
+            arrow.image = UIImage(systemName: "location.north.fill", withConfiguration: UIImage.SymbolConfiguration(pointSize: 18, weight: .bold))
+            arrow.layer.shadowColor = UIColor.white.cgColor
+            arrow.layer.shadowOpacity = 1
+            arrow.layer.shadowRadius = 2
+            arrow.layer.shadowOffset = .zero
             addSubview(arrow)
+            let bike = UIImageView(image: UIImage(systemName: "bicycle", withConfiguration: UIImage.SymbolConfiguration(pointSize: 22, weight: .medium)))
+            bike.tintColor = .white
+            bike.frame = bounds
+            bike.contentMode = .center
+            addSubview(bike)
             displayPriority = .required
             zPriority = .max
             isAccessibilityElement = true
